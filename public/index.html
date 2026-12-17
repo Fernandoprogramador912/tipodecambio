@@ -1666,7 +1666,7 @@
       <div class="press-masthead">
         <div class="press-kicker">Economía · Tipo de cambio · Argentina</div>
         <div class="press-name">Noticias Financieras y Políticas</div>
-        <div class="press-sub">Edición digital · últimas 24 horas · impacto cambiario</div>
+        <div class="press-sub">Edición de la semana · lunes a lunes · se renueva de 7 a 19 h, cada 30 min</div>
       </div>
       <div id="newsGrid">
         <div class="empty-state skeleton">Cargando edición…</div>
@@ -1678,7 +1678,7 @@
 
 <script>
   const REFRESH_INTERVAL  = 10000;
-  const NEWS_REFRESH_MS   = 5 * 60 * 1000;
+  const NEWS_REFRESH_MS   = 30 * 60 * 1000;
   const CHART_REFRESH_MS  = 30 * 1000;
   const THEME_KEY         = 'tcAR_theme';
 
@@ -2082,7 +2082,7 @@
   function renderNews(items) {
     const grid = document.getElementById('newsGrid');
     if (!items || items.length === 0) {
-      grid.innerHTML = `<div class="empty-state"><p>No hay noticias relevantes publicadas en las últimas 24 horas.</p></div>`;
+      grid.innerHTML = `<div class="empty-state"><p>No hay noticias en la edición de esta semana.</p></div>`;
       return;
     }
     const labels = { muy_alto:'Impacto muy alto', alto:'Impacto alto', medio:'Impacto medio', bajo:'Impacto bajo' };
@@ -3766,12 +3766,8 @@
   init().then(() => {
     startFXLoop();
     setInterval(() => {
-      if (!isTradingHours()) {
-        // Para noticias: ampliar a 8:00–17:00 ART
-        const now = new Date();
-        const artMin = (now.getUTCHours() - 3 + 24) % 24 * 60 + now.getUTCMinutes();
-        if (artMin < 8 * 60 || artMin > 17 * 60) return;
-      }
+      const { minOfDay } = artPartsNow();
+      if (minOfDay < 7 * 60 || minOfDay > 19 * 60) return;
       fetchNews();
     }, NEWS_REFRESH_MS);
     setInterval(() => {

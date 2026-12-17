@@ -295,7 +295,7 @@ app.get('/api/projection/history', async (req, res) => {
 // --- API: noticias ---
 app.get('/api/news', async (req, res) => {
   try {
-    // Portada: todos los medios de las últimas 24 h (algunos piden suscripción al abrir)
+    // Portada semanal: lunes a lunes, rotación 7:00–19:00 ART cada 30 min
     const news = await getNewsForDashboard();
     res.json({ ok: true, ...news, fetchedAt: new Date().toISOString() });
   } catch (err) {
