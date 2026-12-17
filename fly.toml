@@ -9,7 +9,7 @@ primary_region = "eze"
   NODE_ENV = "production"
   ENABLE_FUTURES = "true"
   FUTURES_BASE_URL = "https://api.remarkets.primary.com.ar"
-  A3_MATRIZ_WS_URL = "wss://matbarofex.primary.ventures/ws"
+  A3_MATRIZ_WS_URL = "wss://visordeprecios.a3mercados.com.ar/ws"
   A3_MD_TOPIC = "md.rx_DDF_DLR_SPOT"
   A3_MAYORISTA_SYMBOL = "DLR/SPOT"
 

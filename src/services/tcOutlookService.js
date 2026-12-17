@@ -763,10 +763,141 @@ async function generateOutlook(dateStr = todayART(), opts = {}) {
   };
 }
 
+function packBiasBucket(rows) {
+  const n = rows.length;
+  if (!n) return null;
+  const acierto = rows.filter(r => r.verdict === 'acierto').length;
+  const parcial = rows.filter(r => r.verdict === 'parcial').length;
+  const error = rows.filter(r => r.verdict === 'error').length;
+  const pcts = rows.map(r => r.changePct).filter(v => v != null && Number.isFinite(Number(v)));
+  const avg = pcts.length
+    ? +((pcts.reduce((a, b) => a + Number(b), 0) / pcts.length).toFixed(2))
+    : null;
+  return {
+    n,
+    acierto,
+    parcial,
+    error,
+    hitPct: Math.round(((acierto + parcial * 0.5) / n) * 100),
+    avgChangePct: avg,
+  };
+}
+
+function calibrationFromMemory(rows, dateStr) {
+  const by = {
+    alcista: { n: 0, hard: 0, lateral: 0 },
+    bajista: { n: 0, hard: 0, lateral: 0 },
+    mixto: { n: 0, hard: 0, lateral: 0 },
+  };
+  for (const r of rows) {
+    if (!r.morning?.label || !r.outcome?.direction || r.date >= dateStr) continue;
+    const bucket = by[r.morning.label] || (by[r.morning.label] = { n: 0, hard: 0, lateral: 0 });
+    bucket.n += 1;
+    const pred = r.morning.label === 'mixto' ? 'lateral' : r.morning.label;
+    if (pred === r.outcome.direction) bucket.hard += 1;
+    if (r.outcome.direction === 'lateral') bucket.lateral += 1;
+  }
+  const fmt = (b) => (b?.n
+    ? { n: b.n, hardHitPct: Math.round((b.hard / b.n) * 100), endedLateralPct: Math.round((b.lateral / b.n) * 100) }
+    : null);
+  return {
+    whenNewsAlcista: fmt(by.alcista),
+    whenNewsBajista: fmt(by.bajista),
+    whenNewsMixto: fmt(by.mixto),
+  };
+}
+
+/**
+ * Lo ya guardado, visto desde `dateStr` (sin usar el futuro de ese día).
+ * Cruza estimaciones con el resultado de cada rueda (cierre vs día anterior).
+ */
+async function learnedBrief(dateStr) {
+  const [stored, memoryRows] = await Promise.all([
+    listStored(),
+    dayMemory.listRows(120),
+  ]);
+  const mem = new Map(memoryRows.map(r => [r.date, r]));
+  const buckets = { alcista: [], bajista: [], lateral: [] };
+  const recent = [];
+
+  for (const row of stored) {
+    if (!row.estimate || row.date >= dateStr) continue;
+    const outcome = mem.get(row.date)?.outcome;
+    if (!outcome?.direction) continue;
+    const predicted = row.estimate.todayBias;
+    const item = {
+      date: row.date,
+      predicted,
+      confidence: row.estimate.confidence ?? null,
+      actual: outcome.direction,
+      changePct: outcome.changeVsPrevPct ?? null,
+      verdict: verdict(predicted, outcome.direction),
+      minAt: outcome.minAt || null,
+      close: outcome.close ?? null,
+    };
+    if (buckets[predicted]) buckets[predicted].push(item);
+    recent.push(item);
+  }
+  recent.sort((a, b) => b.date.localeCompare(a.date));
+
+  const day = mem.get(dateStr) || null;
+  const morning = day?.morning || null;
+  let similar = [];
+  if (morning?.newsScore != null) {
+    similar = await dayMemory.similarDays(dateStr, morning.newsScore, 4).catch(() => []);
+  }
+
+  return {
+    evaluated: recent.length,
+    byBias: {
+      alcista: packBiasBucket(buckets.alcista),
+      bajista: packBiasBucket(buckets.bajista),
+      lateral: packBiasBucket(buckets.lateral),
+    },
+    recent: recent.slice(0, 6),
+    morning: morning ? {
+      label: morning.label || null,
+      newsScore: morning.newsScore ?? null,
+      summary: morning.summary || null,
+      counts: morning.counts || null,
+      headlines: (morning.headlines || []).slice(0, 4).map(h => ({
+        title: h.title,
+        effect: h.effect,
+        source: h.source,
+      })),
+    } : null,
+    similar: (similar || []).map(s => ({
+      date: s.date,
+      newsLabel: s.newsLabel,
+      direction: s.direction,
+      changePct: s.changeVsPrevPct ?? null,
+      minAt: s.minAt || null,
+    })),
+    calibration: calibrationFromMemory(memoryRows, dateStr),
+    outcome: day?.outcome ? {
+      direction: day.outcome.direction,
+      changePct: day.outcome.changeVsPrevPct ?? null,
+      minAt: day.outcome.minAt || null,
+      maxAt: day.outcome.maxAt || null,
+      open: day.outcome.open ?? null,
+      close: day.outcome.close ?? null,
+      prevClose: day.outcome.prevClose ?? null,
+    } : null,
+    after: day?.after ? { d1: day.after.d1 || null, d3: day.after.d3 || null } : null,
+  };
+}
+
 async function getOutlook(dateStr = todayART(), { view = 'estimate' } = {}) {
   const policy = getRunPolicy(dateStr);
   const stored = await getStored(dateStr);
   const wantEstimate = view !== 'analysis';
+
+  const learned = wantEstimate
+    ? await learnedBrief(dateStr).catch(err => {
+      console.warn('[tc-outlook] learned:', err.message);
+      return null;
+    })
+    : null;
 
   if (!stored) {
     return {
@@ -778,6 +909,7 @@ async function getOutlook(dateStr = todayART(), { view = 'estimate' } = {}) {
       estimate: null,
       view: wantEstimate ? 'estimate' : 'analysis',
       runPolicy: policy,
+      learned,
     };
   }
 
@@ -804,6 +936,7 @@ async function getOutlook(dateStr = todayART(), { view = 'estimate' } = {}) {
     view: wantEstimate ? 'estimate' : 'analysis',
     storage: stored.storage,
     score,
+    learned,
     runPolicy: policy,
   };
 }

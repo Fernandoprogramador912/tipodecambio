@@ -76,7 +76,7 @@ function getImpactLabel(score) {
  */
 /** Boost chico: antes (+3) enterraba Ámbito/La Nación detrás de Infobae/iPro. */
 const PRIORITY_SOURCE_BOOST = 1;
-const MAX_PER_SOURCE = 7;
+const MAX_PER_SOURCE = 12;
 
 function scoreItem(item) {
   let score = scoreText(item.title) + scoreText(item.summary);

@@ -1,17 +1,31 @@
 /**
- * Cotización "Últ" del encabezado Dólar USA en A3 (matbarofex.primary.ventures).
+ * Cotización "Últ" del encabezado Dólar USA en A3 (visordeprecios.a3mercados.com.ar).
  * No es DLR/MAY26: es el instrumento DLR/SPOT (security id rx_DDF_DLR_SPOT).
+ *
+ * El host viejo matbarofex.primary.ventures/ws responde 301 hacia este visor.
+ * El cliente `ws` no sigue redirects: hay que usar la URL nueva o perseguir el Location.
  *
  * Protocolo Matriz DMA (mismo que la web):
  *   enviar: { _req:"S", topicType:"md", topics:["md.rx_DDF_DLR_SPOT"], replace:false }
- *   recibir: ["M:rx_DDF_DLR_SPOT|...|1397|2026-05-18T17:32:12Z|..."]
+ *   en rueda: último en el campo 6
+ *   fuera de rueda: cierre del día en el campo 15 y cierre anterior en el 19
+ *   ej. M:rx_DDF_DLR_SPOT|...|1618|2026-12-16|||1625|2026-12-15
  */
 
 const WebSocket = require('ws');
 const axios = require('axios');
 
-const WS_BASE = (process.env.A3_MATRIZ_WS_URL || 'wss://matbarofex.primary.ventures/ws')
-  .replace(/\?.*$/, '');
+const DEFAULT_WS = 'wss://visordeprecios.a3mercados.com.ar/ws';
+
+function normalizeWsBase(raw) {
+  if (!raw) return DEFAULT_WS;
+  let url = String(raw).trim();
+  if (url.startsWith('https://')) url = `wss://${url.slice('https://'.length)}`;
+  else if (url.startsWith('http://')) url = `ws://${url.slice('http://'.length)}`;
+  return url.replace(/\?.*$/, '');
+}
+
+let wsBase = normalizeWsBase(process.env.A3_MATRIZ_WS_URL || DEFAULT_WS);
 const MD_TOPIC = process.env.A3_MD_TOPIC || 'md.rx_DDF_DLR_SPOT';
 const ENABLED = process.env.ENABLE_FUTURES === 'true';
 
@@ -22,6 +36,7 @@ let cache = {
   asOf: null,
   closePrice: null,
   closeDate: null,
+  fromClose: false,
   topic: MD_TOPIC,
   updatedAt: 0,
 };
@@ -42,20 +57,69 @@ const WS_MAX_SESSION_MS = Number(process.env.A3_WS_MAX_SESSION_MS) || 20 * 60_00
 /** Campos en tick M: (pipe-separated). Índices verificados con A3 en vivo. */
 const LST_FIELD_INDEX = 6;
 const LSTD_FIELD_INDEX = 7;
-const CLOSE_PRICE_INDEX = 15;
-const CLOSE_DATE_INDEX = 16;
+/** Fuera de rueda el último operado viene vacío y el cierre del día está acá. */
+const SETTLE_FIELDS = [
+  { price: 15, date: 16 },
+  { price: 19, date: 20 },
+];
+
+function parsePositive(raw) {
+  if (raw == null || String(raw).trim() === '') return null;
+  const n = parseFloat(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parseIsoDate(raw) {
+  const m = String(raw || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : null;
+}
+
+function todayART() {
+  const art = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  return art.toISOString().slice(0, 10);
+}
+
+/** Fecha sola → 15:00 ART, para que el rótulo no caiga en el día anterior. */
+function asOfIso(asOf) {
+  if (!asOf) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return `${asOf}T18:00:00.000Z`;
+  const d = new Date(asOf);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
 
 function parseMarketDataTick(line) {
   if (!line || !line.startsWith('M:')) return null;
   const parts = line.split('|');
   const topic = parts[0].slice(2);
-  const price = parseFloat(parts[LST_FIELD_INDEX]);
-  if (Number.isNaN(price)) return null;
-  const asOf = parts[LSTD_FIELD_INDEX] || null;
-  const closeRaw = parseFloat(parts[CLOSE_PRICE_INDEX]);
-  const closePrice = Number.isNaN(closeRaw) ? null : closeRaw;
-  const closeDate = parts[CLOSE_DATE_INDEX]?.trim() || null;
-  return { topic, price, asOf, closePrice, closeDate };
+  const live = parsePositive(parts[LST_FIELD_INDEX]);
+  const liveAsOf = parts[LSTD_FIELD_INDEX]?.trim() || null;
+  const today = todayART();
+
+  const settles = SETTLE_FIELDS
+    .map(f => ({ price: parsePositive(parts[f.price]), date: parseIsoDate(parts[f.date]) }))
+    .filter(s => s.price != null && s.date);
+
+  const todaySettle = settles.find(s => s.date === today) || null;
+  const prev = settles
+    .filter(s => s.date < today)
+    .sort((a, b) => b.date.localeCompare(a.date))[0] || null;
+
+  const price = live ?? todaySettle?.price ?? prev?.price ?? null;
+  if (price == null) return null;
+
+  const fromClose = live == null;
+  const asOf = live
+    ? (liveAsOf || null)
+    : (todaySettle?.date || prev?.date || null);
+
+  return {
+    topic,
+    price,
+    asOf,
+    closePrice: prev?.price ?? null,
+    closeDate: prev?.date ?? null,
+    fromClose,
+  };
 }
 
 function applyTick(tick) {
@@ -69,14 +133,17 @@ function applyTick(tick) {
     asOf: tick.asOf,
     closePrice: tick.closePrice ?? cache.closePrice,
     closeDate: tick.closeDate ?? cache.closeDate,
+    fromClose: Boolean(tick.fromClose),
     topic: MD_TOPIC,
     updatedAt: Date.now(),
   };
 
-  try {
-    const { maybeRecordTick } = require('../services/tcIntradayRecorderService');
-    maybeRecordTick(tick.price, tick.asOf);
-  } catch { /* noop */ }
+  if (!tick.fromClose) {
+    try {
+      const { maybeRecordTick } = require('../services/tcIntradayRecorderService');
+      maybeRecordTick(tick.price, tick.asOf);
+    } catch { /* noop */ }
+  }
 }
 
 function touchActivity() {
@@ -179,15 +246,46 @@ async function connect() {
       ws = null;
     }
 
-    const profile = await axios.get('https://matbarofex.primary.ventures/api/v2/profile', {
+    const origin = wsBase.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:').replace(/\/ws$/, '');
+    const profile = await axios.get(`${origin}/api/v2/profile`, {
       timeout: 8000,
+      maxRedirects: 5,
     });
     const csrf = profile.data?.csrfToken || '';
-    const url = `${WS_BASE}?session_id=&conn_id=`;
+    const finalOrigin = (() => {
+      try {
+        return new URL(profile.request?.res?.responseUrl || `${origin}/`).origin;
+      } catch {
+        return origin;
+      }
+    })();
+    const redirectedBase = normalizeWsBase(`${finalOrigin}/ws`);
+    if (redirectedBase !== wsBase) {
+      console.warn(`[A3-WS] Host actualizado → ${redirectedBase}`);
+      wsBase = redirectedBase;
+    }
+    const url = `${wsBase}?session_id=&conn_id=`;
 
     ws = new WebSocket(url, {
-      headers: csrf ? { 'X-CSRF-TOKEN': csrf } : {},
+      headers: {
+        ...(csrf ? { 'X-CSRF-TOKEN': csrf } : {}),
+        Origin: finalOrigin,
+        'User-Agent': 'Mozilla/5.0',
+      },
       handshakeTimeout: 10000,
+    });
+
+    ws.on('unexpected-response', (_req, res) => {
+      const loc = res.headers?.location;
+      if (loc && [301, 302, 307, 308].includes(res.statusCode)) {
+        try {
+          const next = normalizeWsBase(new URL(loc, finalOrigin).toString());
+          if (next && next !== wsBase) {
+            console.warn(`[A3-WS] Redirección ${res.statusCode} → ${next}`);
+            wsBase = next;
+          }
+        } catch { /* noop */ }
+      }
     });
 
     ws.on('open', () => {
@@ -242,12 +340,12 @@ function getDolarUsaUlt() {
       price: cache.price,
       bid: cache.bid,
       ask: cache.ask,
-      asOf: cache.asOf ? new Date(cache.asOf).toISOString() : new Date(cache.updatedAt).toISOString(),
+      asOf: asOfIso(cache.asOf) || new Date(cache.updatedAt).toISOString(),
       closePrice: cache.closePrice,
       closeDate: cache.closeDate,
-      fuente: 'A3 Matriz (DLR/SPOT)',
-      _stale: age > LIVE_FRESH_MS,
-      _fromClose: false,
+      fuente: cache.fromClose ? 'A3 Matriz (cierre)' : 'A3 Matriz (DLR/SPOT)',
+      _stale: cache.fromClose ? false : age > LIVE_FRESH_MS,
+      _fromClose: Boolean(cache.fromClose),
     };
   }
 
@@ -257,7 +355,7 @@ function getDolarUsaUlt() {
       price: cache.closePrice,
       bid: cache.bid,
       ask: cache.ask,
-      asOf: cache.closeDate ? new Date(cache.closeDate).toISOString() : null,
+      asOf: asOfIso(cache.closeDate),
       closePrice: cache.closePrice,
       closeDate: cache.closeDate,
       fuente: 'A3 Matriz (cierre)',

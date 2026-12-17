@@ -108,7 +108,7 @@ async function fetchAllNews() {
 
   const scored = scoreItems(recentItems);
   const deduped = dedupeNews(scored);
-  const ranked = filterAndRank(deduped, { minScore: 1, limit: 45 });
+  const ranked = filterAndRank(deduped, { minScore: 1, limit: 72, maxPerSource: 12 });
   return enrichNewsWithImages(ranked);
 }
 
@@ -130,28 +130,9 @@ async function getNews() {
   }
 }
 
-/**
- * Medios que suelen pedir suscripción / paywall al abrir la nota.
- * Se ocultan en el dashboard; el análisis interno (estimación / memoria) sigue usándolos.
- */
-const DASHBOARD_HIDDEN_SOURCES = [
-  /clar[ií]n/i,
-  /iprofesional/i,
-  /la naci[oó]n/i,
-  /cronista/i,
-];
-
-function isDashboardHiddenSource(source = '') {
-  return DASHBOARD_HIDDEN_SOURCES.some(re => re.test(source));
-}
-
-/** Noticias para mostrar en la UI (sin medios con paywall). */
+/** Noticias para la portada. Se muestran todos los medios; algunos pueden pedir suscripción al abrir la nota. */
 async function getNewsForDashboard() {
-  const news = await getNews();
-  return {
-    ...news,
-    items: (news.items || []).filter(i => !isDashboardHiddenSource(i.source)),
-  };
+  return getNews();
 }
 
-module.exports = { getNews, getNewsForDashboard, isDashboardHiddenSource };
+module.exports = { getNews, getNewsForDashboard };

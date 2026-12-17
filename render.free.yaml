@@ -18,7 +18,7 @@ services:
       - key: FUTURES_BASE_URL
         value: https://api.remarkets.primary.com.ar
       - key: A3_MATRIZ_WS_URL
-        value: wss://matbarofex.primary.ventures/ws
+        value: wss://visordeprecios.a3mercados.com.ar/ws
       - key: A3_MD_TOPIC
         value: md.rx_DDF_DLR_SPOT
       - key: A3_MAYORISTA_SYMBOL

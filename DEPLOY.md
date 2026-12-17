@@ -85,7 +85,7 @@ Si más adelante querés cero cold starts, se puede cambiar Render a plan Starte
 | `FUTURES_USER` | Sí |
 | `FUTURES_PASSWORD` | Sí |
 | `FUTURES_BASE_URL` | `https://api.remarkets.primary.com.ar` |
-| `A3_MATRIZ_WS_URL` | `wss://matbarofex.primary.ventures/ws` |
+| `A3_MATRIZ_WS_URL` | `wss://visordeprecios.a3mercados.com.ar/ws` |
 | `A3_MD_TOPIC` | `md.rx_DDF_DLR_SPOT` |
 | `SUPABASE_URL` | Sí, para historial persistente |
 | `SUPABASE_SERVICE_ROLE_KEY` | Sí, secreto de servidor |

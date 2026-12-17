@@ -708,6 +708,27 @@
     .outlook-meta { font-size: .63rem; color: var(--muted); margin-top: .45rem; }
     .outlook-disclaimer { font-size: .63rem; color: var(--muted); margin-top: .3rem; font-style: italic; }
     .outlook-score-row { display: flex; flex-wrap: wrap; gap: .4rem; margin: .4rem 0 .55rem; }
+    .outlook-learn { margin-top: .55rem; }
+    .outlook-learn-head {
+      font-size: .65rem; font-weight: 700; letter-spacing: .08em;
+      text-transform: uppercase; color: var(--muted); margin-bottom: .4rem;
+    }
+    .outlook-learn-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem;
+    }
+    @media (max-width: 720px) { .outlook-learn-grid { grid-template-columns: 1fr; } }
+    .outlook-learn-card {
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: .45rem .55rem; background: var(--surface2);
+    }
+    .outlook-learn-card.is-current { border-color: var(--blue); }
+    .outlook-learn-card .k {
+      font-size: .58rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em;
+    }
+    .outlook-learn-card .n { font: 700 .95rem var(--font-mono); color: var(--text); margin-top: .1rem; }
+    .outlook-learn-card .s { font-size: .68rem; color: var(--muted); margin-top: .15rem; line-height: 1.35; }
+    .outlook-learn-list { display: flex; flex-direction: column; gap: .28rem; margin-top: .4rem; }
+    .outlook-learn-line { font-size: .72rem; color: var(--text); line-height: 1.35; }
     .outlook-verdict {
       font: 700 .68rem var(--font); padding: .16rem .45rem; border-radius: 5px;
     }
@@ -2068,7 +2089,7 @@
     const [lead, ...rest] = items;
     const side = rest.slice(0, 6);
     const deck = rest.slice(6, 18);
-    const more = rest.slice(18, 36);
+    const more = rest.slice(18);
 
     const leadHtml = `
       <a class="press-lead" href="${escHtml(lead.link)}" target="_blank" rel="noopener noreferrer">
@@ -2940,6 +2961,87 @@
     }
   }
 
+  function fmtSignedPct(n) {
+    if (n == null || Number.isNaN(Number(n))) return '';
+    const v = Number(n);
+    const sign = v > 0 ? '+' : '';
+    return `${sign}${v.toFixed(2).replace('.', ',')}%`;
+  }
+
+  function renderLearned(learned, currentBias) {
+    if (!learned || !learned.evaluated) return '';
+    const biasName = { alcista: 'Alcista', bajista: 'Bajista', lateral: 'Lateral', mixto: 'Mixto' };
+    const cards = ['alcista', 'bajista', 'lateral'].map(key => {
+      const b = learned.byBias?.[key];
+      if (!b) {
+        return `<div class="outlook-learn-card"><div class="k">Si dijimos ${biasName[key]}</div><div class="s">Sin ruedas evaluadas.</div></div>`;
+      }
+      const current = currentBias === key ? ' is-current' : '';
+      return `<div class="outlook-learn-card${current}">
+        <div class="k">Si dijimos ${biasName[key]}</div>
+        <div class="n">${b.hitPct}%</div>
+        <div class="s">${b.acierto} ${b.acierto === 1 ? 'acierto' : 'aciertos'} · ${b.parcial} ${b.parcial === 1 ? 'parcial' : 'parciales'} · ${b.error} ${b.error === 1 ? 'error' : 'errores'} · ${b.n} ruedas${b.avgChangePct != null ? ` · promedio ${fmtSignedPct(b.avgChangePct)}` : ''}</div>
+      </div>`;
+    }).join('');
+
+    const recent = (learned.recent || []).map(r =>
+      `<div class="outlook-learn-line"><span class="h-date">${formatStoredDay(r.date)}</span> estimamos <strong>${biasName[r.predicted] || r.predicted}</strong> y el cierre fue <strong>${biasName[r.actual] || r.actual}</strong>${r.changePct != null ? ` (${fmtSignedPct(r.changePct)})` : ''}${r.minAt ? ` · mínimo ${escHtml(r.minAt)}` : ''} · <span class="outlook-verdict ${r.verdict}">${{ acierto: 'Acierto', parcial: 'Parcial', error: 'Error' }[r.verdict] || r.verdict}</span></div>`
+    ).join('');
+
+    const morning = learned.morning;
+    const morningHtml = morning ? `
+      <div class="outlook-box" style="margin-top:.45rem">
+        <h4>Noticias de esa mañana</h4>
+        <p><span class="outlook-bias ${morning.label === 'mixto' ? 'lateral' : (morning.label || 'lateral')}">${biasName[morning.label] || morning.label || '—'}</span>
+        ${morning.newsScore != null ? ` · score ${morning.newsScore}` : ''}
+        ${morning.counts ? ` · ${morning.counts.bajista || 0} bajistas, ${morning.counts.alcista || 0} alcistas, ${morning.counts.neutro || 0} neutras` : ''}</p>
+        ${morning.summary ? `<p style="margin-top:.3rem">${escHtml(morning.summary)}</p>` : ''}
+        ${(morning.headlines || []).length ? `<div class="outlook-learn-list">${morning.headlines.map(h =>
+          `<div class="outlook-learn-line"><span class="outlook-chip ${h.effect || ''}">${escHtml(h.effect || 'neutro')}</span> ${escHtml(h.title || '')}</div>`
+        ).join('')}</div>` : ''}
+      </div>` : '';
+
+    const cal = learned.calibration || {};
+    const calBits = [
+      ['alcista', cal.whenNewsAlcista],
+      ['bajista', cal.whenNewsBajista],
+      ['mixto', cal.whenNewsMixto],
+    ].filter(([, b]) => b?.n).map(([name, b]) =>
+      `mañana ${biasName[name].toLowerCase()}: acertó el cierre ${b.hardHitPct}% y terminó lateral ${b.endedLateralPct}% (n=${b.n})`
+    );
+    const calHtml = calBits.length
+      ? `<p class="outlook-learn-line" style="margin-top:.4rem">Con las mañanas ya guardadas, ${calBits.join(' · ')}.</p>`
+      : '';
+
+    const similar = (learned.similar || []).map(s =>
+      `<div class="outlook-learn-line">${formatStoredDay(s.date)} · mañana ${biasName[s.newsLabel] || s.newsLabel || '—'} → cierre ${biasName[s.direction] || s.direction}${s.changePct != null ? ` (${fmtSignedPct(s.changePct)})` : ''}${s.minAt ? ` · mínimo ${escHtml(s.minAt)}` : ''}</div>`
+    ).join('');
+
+    const outcome = learned.outcome;
+    const outcomeHtml = outcome ? `
+      <div class="outlook-learn-line" style="margin-top:.35rem">Esa rueda: apertura ${outcome.open ?? '—'} → cierre ${outcome.close ?? '—'} (${biasName[outcome.direction] || outcome.direction}${outcome.changePct != null ? ` ${fmtSignedPct(outcome.changePct)}` : ''} vs ${outcome.prevClose ?? 'el cierre anterior'})${outcome.minAt ? `. Mínimo a las ${escHtml(outcome.minAt)}` : ''}${outcome.maxAt ? `, máximo a las ${escHtml(outcome.maxAt)}` : ''}.</div>` : '';
+
+    const after = learned.after;
+    const afterBits = [];
+    if (after?.d1?.direction) afterBits.push(`al día siguiente ${biasName[after.d1.direction] || after.d1.direction}${after.d1.pct != null ? ` (${fmtSignedPct(after.d1.pct)})` : ''}`);
+    if (after?.d3?.direction) afterBits.push(`a 3 ruedas ${biasName[after.d3.direction] || after.d3.direction}${after.d3.pct != null ? ` (${fmtSignedPct(after.d3.pct)})` : ''}`);
+    const afterHtml = afterBits.length
+      ? `<div class="outlook-learn-line">Después de ese cierre: ${afterBits.join(' · ')}.</div>`
+      : '';
+
+    return `
+      <div class="outlook-learn">
+        <div class="outlook-learn-head">Con lo ya guardado · ${learned.evaluated} ruedas con estimación y resultado</div>
+        <div class="outlook-learn-grid">${cards}</div>
+        ${outcomeHtml}
+        ${afterHtml}
+        ${calHtml}
+        ${recent ? `<div class="outlook-box" style="margin-top:.45rem"><h4>Últimas estimaciones vs el cierre</h4><div class="outlook-learn-list">${recent}</div></div>` : ''}
+        ${similar ? `<div class="outlook-box" style="margin-top:.45rem"><h4>Mañanas parecidas y qué hizo el dólar</h4><div class="outlook-learn-list">${similar}</div></div>` : ''}
+        ${morningHtml}
+      </div>`;
+  }
+
   function renderOutlook(data) {
     const el = document.getElementById('outlookBody');
     const dateStr = data.date || outlookDate();
@@ -2978,7 +3080,8 @@
           <div class="outlook-hero-meta">${mode === 'estimate'
             ? 'La tasa de aciertos se mide sobre estas estimaciones, al cierre de la rueda.'
             : 'El análisis no entra en la tasa de aciertos (eso es la Estimación).'}</div>
-        </div>`;
+        </div>
+        ${mode === 'estimate' ? renderLearned(data.learned, null) : ''}`;
       return;
     }
     const a = data.analysis;
@@ -3032,6 +3135,7 @@
         <div class="outlook-hero-meta">Confianza ${a.confidence ?? '—'}%${genAt ? ` · generado ${genAt}` : ''}${mode === 'estimate' ? ' · cuenta para aciertos' : ' · no cuenta para aciertos'}</div>
       </div>
       ${scoreBits.length ? `<div class="outlook-score-row">${scoreBits.join('')}</div>` : ''}
+      ${mode === 'estimate' ? renderLearned(data.learned, a.todayBias) : ''}
       <div class="outlook-grid">
         <div class="outlook-box"><h4>Factores clave</h4>
           ${drivers ? `<div class="outlook-drivers" style="margin-top:0">${drivers}</div>` : '<p>Sin factores destacados.</p>'}

@@ -295,7 +295,7 @@ app.get('/api/projection/history', async (req, res) => {
 // --- API: noticias ---
 app.get('/api/news', async (req, res) => {
   try {
-    // Solo medios sin paywall fuerte; Clarín/iPro/LN/Cronista quedan para el análisis interno
+    // Portada: todos los medios de las últimas 24 h (algunos piden suscripción al abrir)
     const news = await getNewsForDashboard();
     res.json({ ok: true, ...news, fetchedAt: new Date().toISOString() });
   } catch (err) {

@@ -61,14 +61,82 @@ function maybeRecord(usd) {
   record(usd.venta, usd.venta, usd.fechaActualizacion || new Date().toISOString());
 }
 
+const CIERRE_MAX_AGE_DAYS = 6;
+
+function cierreAgeDays(fecha) {
+  if (!fecha) return Infinity;
+  const today = cierreStore.todayART();
+  const a = Date.parse(`${fecha}T00:00:00Z`);
+  const b = Date.parse(`${today}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+  return Math.round((b - a) / 86400000);
+}
+
+function yesterdayART() {
+  const art = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  art.setUTCDate(art.getUTCDate() - 1);
+  return art.toISOString().slice(0, 10);
+}
+
+/** Mayorista público (Ámbito / DolarApi) cuando A3 no tiene tick. */
+async function fetchPublicMayorista() {
+  const [ambitoRes, dolarRes] = await Promise.allSettled([
+    axios.get(`${AMBITO_BASE}/dolar/mayorista/variacion`, { timeout: 5000 }),
+    axios.get(`${DOLAR_API_BASE}/dolares/mayorista`, { timeout: 5000 }),
+  ]);
+
+  let venta = null;
+  let fecha = null;
+  let fuente = null;
+  let cierreValor = null;
+  let cierreFecha = null;
+
+  if (ambitoRes.status === 'fulfilled') {
+    const d = ambitoRes.value.data || {};
+    const v = parseAmbitoNum(d.venta);
+    const ant = parseAmbitoNum(d.valor_cierre_ant);
+    if (v != null) {
+      venta = v;
+      fuente = 'Ámbito';
+      const m = String(d.fecha || '').match(/(\d{2})\/(\d{2})\/(\d{4})(?:\s*-\s*(\d{2}):(\d{2}))?/);
+      fecha = m
+        ? `${m[3]}-${m[2]}-${m[1]}T${m[4] || '15'}:${m[5] || '00'}:00-03:00`
+        : new Date().toISOString();
+      if (m) cierreStore.recordClose(`${m[3]}-${m[2]}-${m[1]}`, v);
+    }
+    if (ant != null) {
+      cierreValor = ant;
+      cierreFecha = yesterdayART();
+      cierreStore.recordClose(cierreFecha, ant);
+    }
+  }
+
+  if ((venta == null || cierreValor == null) && dolarRes.status === 'fulfilled') {
+    const d = dolarRes.value.data || {};
+    const day = d.fechaActualizacion ? String(d.fechaActualizacion).slice(0, 10) : null;
+    if (venta == null && d.venta != null) {
+      venta = d.venta;
+      fecha = d.fechaActualizacion || new Date().toISOString();
+      fuente = 'DolarApi';
+      if (day) cierreStore.recordClose(day, d.venta);
+    }
+  }
+
+  return { venta, fecha, fuente, cierreValor, cierreFecha };
+}
+
 /** Último cierre de rueda anterior (día < hoy ART): A3 histórico o fallback Ámbito/DolarApi. */
 async function fetchUltimoCierre(spot) {
   if (spot?.closePrice != null && spot?.closeDate) {
     cierreStore.recordClose(spot.closeDate, spot.closePrice);
   }
+  if (spot?._fromClose && spot?.price != null && spot?.asOf) {
+    const day = String(spot.asOf).slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) cierreStore.recordClose(day, spot.price);
+  }
 
   const stored = cierreStore.getCierreAnterior();
-  if (stored.cierreValor != null) {
+  if (stored.cierreValor != null && cierreAgeDays(stored.cierreFecha) <= CIERRE_MAX_AGE_DAYS) {
     return {
       cierreValor: stored.cierreValor,
       cierreFecha: stored.cierreFecha,
@@ -123,11 +191,28 @@ async function fetchUltimoCierre(spot) {
   return { cierreValor: null, cierreFecha: null, cierreFuente: null };
 }
 
-/** Dólar mayorista en UI = Últ A3 en rueda; fuera de rueda → último cierre (A3/Ámbito/DolarApi). */
+/** Dólar mayorista en UI = Últ A3 en rueda; fuera de rueda → cierre A3 o Ámbito/DolarApi. */
 async function fetchMayoristaFromA3() {
   const spot = await getSpotRef();
   const cierre = await fetchUltimoCierre(spot);
-  const venta = spot?.price ?? cierre.cierreValor ?? null;
+  let venta = spot?.price ?? null;
+  let publicQuote = null;
+
+  if (venta == null || cierre.cierreValor == null) {
+    publicQuote = await fetchPublicMayorista();
+  }
+  if (venta == null) venta = publicQuote?.venta ?? null;
+  if (
+    venta == null
+    && cierre.cierreValor != null
+    && cierreAgeDays(cierre.cierreFecha) <= CIERRE_MAX_AGE_DAYS
+  ) {
+    venta = cierre.cierreValor;
+  }
+
+  const cierreValor = cierre.cierreValor ?? publicQuote?.cierreValor ?? null;
+  const cierreFecha = cierre.cierreFecha ?? publicQuote?.cierreFecha ?? null;
+  const cierreFuente = cierre.cierreFuente || publicQuote?.fuente || null;
 
   if (venta == null) {
     throw new Error('Sin cotización mayorista (A3 ni cierre auxiliar disponible)');
@@ -136,21 +221,21 @@ async function fetchMayoristaFromA3() {
   const fromLive = spot?.price != null && !spot?._stale && !spot?._fromClose;
   const fromLastTick = spot?.price != null && spot?._stale && !spot?._fromClose;
 
+  const usedPublic = spot?.price == null && publicQuote?.venta != null;
+
   return {
     nombre: 'Mayorista',
     venta,
-    fechaActualizacion: spot?.asOf ?? new Date().toISOString(),
-    fuente: fromLive
+    fechaActualizacion: spot?.asOf ?? publicQuote?.fecha ?? new Date().toISOString(),
+    fuente: spot?.price != null
       ? (spot.fuente || 'A3')
-      : fromLastTick
-        ? (spot.fuente || 'A3')
-        : (cierre.cierreFuente || spot?.fuente || 'Cierre'),
-    cierreValor: cierre.cierreValor ?? null,
-    cierreFecha: cierre.cierreFecha ?? null,
-    cierreFuente: cierre.cierreFuente,
+      : (usedPublic ? (publicQuote.fuente || 'Ámbito') : (cierreFuente || 'Cierre')),
+    cierreValor,
+    cierreFecha,
+    cierreFuente,
     _fromA3: fromLive || fromLastTick,
     _fromCierre: !fromLive && !fromLastTick,
-    _stale: Boolean(spot?._stale && !fromLive),
+    _stale: Boolean(spot?._stale && !fromLive && !usedPublic),
   };
 }
 
