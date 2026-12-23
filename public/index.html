@@ -844,11 +844,17 @@
     .fut-table .sym { color: var(--blue); font-weight: 600; letter-spacing: .02em; }
     .fut-table .ask { font-weight: 700; color: var(--amber); }
     .fut-table .bid { color: var(--green); }
+    .fut-table .tna { color: var(--text); font-weight: 600; }
     .fut-table .delta-up { color: var(--green); }
     .fut-table .delta-down { color: var(--red); }
     .fut-table .delta-flat { color: var(--muted); }
     .fut-table .spread { color: var(--muted); }
     .fut-table .na { color: var(--muted); }
+    .futures-tna-badge {
+      display: inline-flex; gap: .55rem; flex-wrap: wrap; align-items: center;
+      margin: 0 0 .4rem; font-size: .62rem; font-family: var(--font-mono); color: var(--muted);
+    }
+    .futures-tna-badge strong { color: var(--text); font-weight: 700; }
     .curve-card {
       margin-top: .5rem;
       border: 1px solid var(--border);
@@ -1185,7 +1191,7 @@
       .press-deck { grid-template-columns: 1fr; }
     }
 
-    /* ── Card Spread MEP/Mayorista ── */
+    /* ── Card Spread MEP/Mayorista + CCL/brechas ── */
     .spread-card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -1196,11 +1202,46 @@
       grid-template-areas:
         "title title"
         "main prices"
+        "brechas brechas"
         "signal signal";
       column-gap: 1.75rem;
       row-gap: .75rem;
       align-items: center;
       min-width: 0;
+    }
+    .brecha-grid {
+      grid-area: brechas;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: .55rem;
+      min-width: 0;
+    }
+    .brecha-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: .45rem .55rem;
+      min-width: 0;
+    }
+    .brecha-box .bh {
+      font-size: .55rem; text-transform: uppercase; letter-spacing: .05em;
+      color: var(--muted); margin-bottom: .25rem; font-weight: 700;
+    }
+    .brecha-box .bp {
+      font-size: 1.05rem; font-weight: 800; font-family: var(--font);
+      font-variant-numeric: tabular-nums; line-height: 1.1;
+    }
+    .brecha-box .bp.up { color: var(--red); }
+    .brecha-box .bp.down { color: var(--green); }
+    .brecha-box .bm {
+      font-size: .62rem; color: var(--muted); margin-top: .2rem;
+      font-family: var(--font-mono); line-height: 1.35;
+    }
+    .brecha-box .bm .acc-up { color: var(--red); }
+    .brecha-box .bm .acc-down { color: var(--green); }
+    .ccl-price-row {
+      display: flex; gap: .75rem; justify-content: space-evenly; flex-wrap: wrap;
+      margin-top: .35rem; width: 100%;
     }
     .spread-head { grid-area: title; }
     .spread-main-wrap { grid-area: main; min-width: 0; }
@@ -1428,6 +1469,7 @@
           "title"
           "main"
           "prices"
+          "brechas"
           "signal";
         row-gap: .55rem;
       }
@@ -1445,11 +1487,14 @@
       }
       .spread-price-item { text-align: center; min-width: 0; }
       .spread-signal { font-size: .64rem; line-height: 1.35; }
+      .brecha-grid { grid-template-columns: 1fr; }
+      .brecha-box .bp { font-size: .98rem; }
 
       .futures-panel { padding: .5rem .55rem .6rem; }
-      .fut-table { font-size: .64rem; }
+      .fut-table { font-size: .58rem; }
       .fut-table th,
-      .fut-table td { padding: .26rem .32rem; }
+      .fut-table td { padding: .22rem .28rem; }
+      .futures-tna-badge { font-size: .58rem; }
       .curve-wrap { height: 120px; }
 
       .press { padding: .85rem .75rem 1rem; }
@@ -1519,7 +1564,7 @@
     </section>
 
     <section class="desk-panel mob-o-eur">
-      <div class="section-title">EUR · MEP</div>
+      <div class="section-title">EUR · MEP · CCL</div>
       <div class="fx-secondary-grid">
         <div class="eur-card skeleton" id="eurCard">
           <div class="fx-pair-label"><span class="fx-flags" aria-hidden="true"><img class="fx-flag-img" src="/flags/eu.svg" width="18" height="12" alt=""><img class="fx-flag-img" src="/flags/ar.svg" width="18" height="12" alt=""></span><span>EUR / ARS</span></div>
@@ -1529,14 +1574,15 @@
           </div>
         </div>
         <div class="spread-card skeleton" id="spreadCard">
-          <div style="color:var(--muted);font-size:.82rem;">Cargando MEP...</div>
+          <div style="color:var(--muted);font-size:.82rem;">Cargando MEP / CCL...</div>
         </div>
       </div>
     </section>
 
     <section class="desk-panel futures-panel mob-o-futures">
       <div class="section-title">Futuros DLR · 12m</div>
-      <div class="futures-meta" id="futuresMeta">Matba Rofex · venta (OF)</div>
+      <div class="futures-meta" id="futuresMeta">Matba Rofex · venta (OF) · TNA implícita</div>
+      <div class="futures-tna-badge" id="futuresTnaBadge" hidden></div>
       <div id="futuresOffline" class="futures-offline" hidden></div>
       <div class="fut-table-wrap">
         <table class="fut-table" aria-label="Futuros dólar próximos 12 meses">
@@ -1545,12 +1591,14 @@
               <th>Contrato</th>
               <th>Compra</th>
               <th>Venta</th>
+              <th>TNA</th>
+              <th>ΔTNA</th>
               <th>Δ</th>
               <th>Spr</th>
             </tr>
           </thead>
           <tbody id="futuresBody">
-            <tr><td colspan="5" class="na">Cargando…</td></tr>
+            <tr><td colspan="7" class="na">Cargando…</td></tr>
           </tbody>
         </table>
       </div>
@@ -2425,7 +2473,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if (!json.ok) throw new Error(json.error);
-      const { usd, eur, mep, spreadMepMayorista, forexGlobal } = json.data;
+      const { usd, eur, mep, ccl, spreadMepMayorista, brechas, forexGlobal } = json.data;
       updateFeedStatus({ latencyMs: Math.round(performance.now() - t0) });
 
       if (usd && isTradingHours() && !opts.reconnect) {
@@ -2444,7 +2492,13 @@
 
       if (usd) renderUSD(usd);
       if (eur) renderEUR(eur);
-      renderSpread(mep, usd, spreadMepMayorista || { montoARS: null, pct: null });
+      renderSpread(
+        mep,
+        usd,
+        spreadMepMayorista || { montoARS: null, pct: null },
+        ccl || null,
+        brechas || null
+      );
       if (forexGlobal) renderFxGlobal(forexGlobal, usd);
       // Guardar punto en localStorage y actualizar gráfico
       if (usd?.venta && isChartRecordingHours() && !usd._fromCierre && !usd._fromClose) {
@@ -3511,10 +3565,23 @@
     fwdCurveChart = updateChartInstance(fwdCurveChart, 'fwdCurveChart', chartData, options);
   }
 
+  function fmtTna(v) {
+    if (v == null || !Number.isFinite(Number(v))) return null;
+    return Number(v).toLocaleString('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  }
+
+  function fmtDeltaTna(v) {
+    if (v == null || !Number.isFinite(Number(v))) return null;
+    const n = Number(v);
+    const sign = n > 0 ? '+' : '';
+    return sign + n.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
   function renderFutures(payload, fetchedAt) {
     const body = document.getElementById('futuresBody');
     const offline = document.getElementById('futuresOffline');
     const meta = document.getElementById('futuresMeta');
+    const badge = document.getElementById('futuresTnaBadge');
     if (!body) return;
 
     const data = payload || {};
@@ -3528,7 +3595,10 @@
       const when = fetchedAt
         ? ` · ${new Date(fetchedAt).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })}`
         : '';
-      meta.textContent = `Matba · venta (OF)${src}${when}`;
+      const spotTxt = data.spot != null
+        ? ` · spot $${Number(data.spot).toLocaleString('es-AR', { maximumFractionDigits: 2 })}`
+        : '';
+      meta.textContent = `Matba · venta (OF) · TNA vs Mayorista${src}${spotTxt}${when}`;
     }
 
     if (!data.enabled) {
@@ -3536,7 +3606,8 @@
         offline.hidden = false;
         offline.textContent = 'Futuros desactivados. Activá ENABLE_FUTURES=true en .env';
       }
-      body.innerHTML = `<tr><td colspan="5" class="na">Desactivado</td></tr>`;
+      if (badge) badge.hidden = true;
+      body.innerHTML = `<tr><td colspan="7" class="na">Desactivado</td></tr>`;
       return;
     }
 
@@ -3545,7 +3616,8 @@
         offline.hidden = false;
         offline.textContent = 'Sin contratos de futuros disponibles.';
       }
-      body.innerHTML = `<tr><td colspan="5" class="na">Sin contratos</td></tr>`;
+      if (badge) badge.hidden = true;
+      body.innerHTML = `<tr><td colspan="7" class="na">Sin contratos</td></tr>`;
       return;
     }
 
@@ -3557,6 +3629,18 @@
       }
     } else if (offline) {
       offline.hidden = true;
+    }
+
+    const front = contracts.find(c => c.tna != null) || contracts[0];
+    if (badge && front?.tna != null) {
+      const dCls = front.deltaTna > 0 ? 'delta-up' : front.deltaTna < 0 ? 'delta-down' : 'delta-flat';
+      const dTxt = fmtDeltaTna(front.deltaTna) ?? '—';
+      badge.hidden = false;
+      badge.innerHTML = `<span>Front <strong>${escHtml(shortFutSymbol(front.symbol))}</strong></span>`
+        + `<span>TNA <strong>${fmtTna(front.tna)}%</strong></span>`
+        + `<span>ΔTNA sesión <strong class="${dCls}">${dTxt} pp</strong></span>`;
+    } else if (badge) {
+      badge.hidden = true;
     }
 
     body.innerHTML = contracts.map(c => {
@@ -3576,12 +3660,17 @@
         deltaHtml = '<span class="delta-flat">0</span>';
       }
 
+      const tnaTxt = fmtTna(c.tna);
+      const dTnaTxt = fmtDeltaTna(c.deltaTna);
+      const dTnaCls = c.deltaTna > 0 ? 'delta-up' : c.deltaTna < 0 ? 'delta-down' : 'delta-flat';
       const spread = (ask != null && bid != null) ? ask - bid : null;
       return `
         <tr>
           <td class="sym">${escHtml(shortFutSymbol(c.symbol))}</td>
           <td class="bid">${bid != null ? fmtFut(bid) : '<span class="na">—</span>'}</td>
           <td class="ask"><span class="px-flash${flash}">${ask != null ? fmtFut(ask) : '—'}</span></td>
+          <td class="tna">${tnaTxt != null ? tnaTxt + '%' : '<span class="na">—</span>'}</td>
+          <td>${dTnaTxt != null ? `<span class="${dTnaCls}">${dTnaTxt}</span>` : '<span class="delta-flat">—</span>'}</td>
           <td>${deltaHtml}</td>
           <td class="spread">${spread != null ? fmtFut(spread) : '<span class="na">—</span>'}</td>
         </tr>`;
@@ -3614,8 +3703,22 @@
     }
   }
 
-  // ── Spread MEP vs Mayorista ──
-  function renderSpread(mep, usd, spreadData) {
+  // ── Spread MEP vs Mayorista + CCL / brechas ──
+  function fmtBrechaDelta(v) {
+    if (v == null || !Number.isFinite(Number(v))) return '—';
+    const n = Number(v);
+    const sign = n > 0 ? '+' : '';
+    return sign + n.toFixed(2) + ' pp';
+  }
+
+  function fmtAccel(v) {
+    if (v == null || !Number.isFinite(Number(v))) return '—';
+    const n = Number(v);
+    const sign = n > 0 ? '+' : '';
+    return sign + n.toFixed(3);
+  }
+
+  function renderSpread(mep, usd, spreadData, ccl, brechas) {
     const card = document.getElementById('spreadCard');
     card.classList.remove('skeleton');
 
@@ -3645,20 +3748,32 @@
 
     const fmtMoney = v => v != null ? '$' + v.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—';
 
+    const mepB = brechas?.mep || {};
+    const cclB = brechas?.ccl || {};
+    const mepPct = mepB.pct != null ? mepB.pct : pct;
+    const cclPct = cclB.pct;
+    const mepDir = mepB.deltaPct > 0 ? 'up' : mepB.deltaPct < 0 ? 'down' : '';
+    const cclDir = cclB.deltaPct > 0 ? 'up' : cclB.deltaPct < 0 ? 'down' : '';
+    const mepAccCls = mepB.accelPpPerMin2 > 0 ? 'acc-up' : mepB.accelPpPerMin2 < 0 ? 'acc-down' : '';
+    const cclAccCls = cclB.accelPpPerMin2 > 0 ? 'acc-up' : cclB.accelPpPerMin2 < 0 ? 'acc-down' : '';
+
+    const cclCompra = ccl?.compra ?? null;
+    const cclVenta = ccl?.venta ?? null;
+
     card.innerHTML = `
       <div class="spread-head">
-        <div class="spread-title">Spread MEP compra — Mayorista venta</div>
+        <div class="spread-title">Spread MEP · CCL · Brechas vs Mayorista</div>
       </div>
       <div class="spread-main-wrap">
         <div class="spread-main">
           <div class="spread-val-block">
-            <div class="label">Monto</div>
+            <div class="label">Spread MEP</div>
             <div class="val ${pct >= 0.5 ? 'positive' : pct < 0 ? 'negative' : 'neutral'}">
               ${monto >= 0 ? '+' : ''}${fmtMoney(monto)}
             </div>
           </div>
           <div class="spread-val-block">
-            <div class="label">Porcentaje</div>
+            <div class="label">% MEP</div>
             <div class="val ${pct >= 0.5 ? 'positive' : pct < 0 ? 'negative' : 'neutral'}">
               ${pct >= 0 ? '+' : ''}${pct?.toFixed(2)}%
             </div>
@@ -3671,13 +3786,41 @@
           <div class="sp-val">${fmtMoney(mep.compra)}</div>
         </div>
         <div class="spread-price-item">
-          <div class="sp-lbl">Mayorista venta</div>
+          <div class="sp-lbl">CCL compra</div>
+          <div class="sp-val">${fmtMoney(cclCompra)}</div>
+        </div>
+        <div class="spread-price-item">
+          <div class="sp-lbl">Mayorista</div>
           <div class="sp-val">${fmtMoney(usd.venta)}</div>
+        </div>
+        <div class="spread-price-item">
+          <div class="sp-lbl">CCL venta</div>
+          <div class="sp-val">${fmtMoney(cclVenta)}</div>
+        </div>
+      </div>
+      <div class="brecha-grid">
+        <div class="brecha-box">
+          <div class="bh">Brecha MEP</div>
+          <div class="bp ${mepDir}">${mepPct != null ? (mepPct >= 0 ? '+' : '') + mepPct.toFixed(2) + '%' : '—'}</div>
+          <div class="bm">
+            Δ sesión ${fmtBrechaDelta(mepB.deltaPct)}
+            · vel ${mepB.velocityPpPerMin != null ? mepB.velocityPpPerMin.toFixed(3) : '—'} pp/min
+            · acel <span class="${mepAccCls}">${fmtAccel(mepB.accelPpPerMin2)}</span>
+          </div>
+        </div>
+        <div class="brecha-box">
+          <div class="bh">Brecha CCL</div>
+          <div class="bp ${cclDir}">${cclPct != null ? (cclPct >= 0 ? '+' : '') + cclPct.toFixed(2) + '%' : '—'}</div>
+          <div class="bm">
+            Δ sesión ${fmtBrechaDelta(cclB.deltaPct)}
+            · vel ${cclB.velocityPpPerMin != null ? cclB.velocityPpPerMin.toFixed(3) : '—'} pp/min
+            · acel <span class="${cclAccCls}">${fmtAccel(cclB.accelPpPerMin2)}</span>
+          </div>
         </div>
       </div>
       <div class="spread-foot">
         <div class="spread-signal ${signalClass}">${signalText}</div>
-        <div class="spread-note">Comparación: comprás USD vía MEP (compra) vs cotización mayorista (venta)</div>
+        <div class="spread-note">Brechas vs Mayorista venta · aceleración intradiaria en memoria de sesión (pp/min²). CCL: ${ccl?.fuente || 'sin dato'}.</div>
       </div>
     `;
   }

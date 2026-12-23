@@ -1,6 +1,7 @@
 const axios = require('axios');
 const wsProvider = require('./wsProvider');
 const a3MatrizWs = require('./a3MatrizWsProvider');
+const { enrichContractsWithTna } = require('../services/tnaService');
 const {
   MONTH_ABBR,
   nearestContracts,
@@ -198,6 +199,24 @@ function preferA3First() {
   return Boolean(process.env.VERCEL) || !FUTURES_USER || !FUTURES_PASSWORD;
 }
 
+async function withTna(contracts, cached, source) {
+  let spot = null;
+  try {
+    const ref = await getSpotRef();
+    spot = ref?.price ?? null;
+  } catch (err) {
+    console.warn('[futures] spot para TNA:', err.message);
+  }
+  const withRates = enrichContractsWithTna(contracts, spot);
+  return {
+    enabled: true,
+    contracts: withRates,
+    cached,
+    source,
+    spot,
+  };
+}
+
 async function getFutures() {
   if (!ENABLED) {
     return {
@@ -207,17 +226,13 @@ async function getFutures() {
         note: 'Activar con ENABLE_FUTURES=true en .env',
         stub: true,
       })),
+      spot: null,
     };
   }
 
   const now = Date.now();
   if (futuresCache && now - futuresCachedAt < FUTURES_CACHE_TTL_MS) {
-    return {
-      enabled: true,
-      contracts: futuresCache,
-      cached: true,
-      source: futuresCacheSource || 'cache',
-    };
+    return withTna(futuresCache, true, futuresCacheSource || 'cache');
   }
 
   let enriched = null;
@@ -264,7 +279,7 @@ async function getFutures() {
   futuresCache = enriched;
   futuresCachedAt = now;
   futuresCacheSource = source;
-  return { enabled: true, contracts: enriched, cached: false, source };
+  return withTna(enriched, false, source);
 }
 
 /**
