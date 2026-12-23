@@ -30,6 +30,7 @@ const TOKEN_TTL_MS = 55 * 60 * 1000; // 55 minutos (tokens duran ~1h)
 // Cache de futuros completo
 let futuresCache = null;
 let futuresCachedAt = 0;
+let futuresCacheSource = null;
 const FUTURES_CACHE_TTL_MS = 15 * 1000; // 15 segundos
 
 // Cache del spot de referencia (contrato más cercano, solo para USD card)
@@ -166,6 +167,37 @@ async function fetchAllFutures() {
   );
 }
 
+function hasQuotes(contracts) {
+  return (contracts || []).some(c => c.ask != null || c.bid != null || c.lastPrice != null);
+}
+
+/**
+ * Preferir A3 Matriz (guest) cuando Primary REST/WS no traen precios.
+ * En Vercel el WS de Primary está desactivado y api.remarkets suele fallar;
+ * el snapshot corto a A3 es la fuente confiable del panel de 12 meses.
+ */
+async function resolveFromA3() {
+  const cached = a3MatrizWs.getCachedFuturesContracts();
+  if (hasQuotes(cached)) {
+    return { contracts: cached, source: 'a3' };
+  }
+  try {
+    const snap = await a3MatrizWs.fetchFuturesSnapshot();
+    if (hasQuotes(snap)) {
+      return { contracts: snap, source: 'a3' };
+    }
+  } catch (err) {
+    console.warn('[futures] Snapshot A3 falló:', err.message);
+  }
+  return null;
+}
+
+function preferA3First() {
+  // Vercel no mantiene WS Primary; remakets suele colgar/timeout.
+  // Sin credenciales Primary, A3 guest es la única fuente viable.
+  return Boolean(process.env.VERCEL) || !FUTURES_USER || !FUTURES_PASSWORD;
+}
+
 async function getFutures() {
   if (!ENABLED) {
     return {
@@ -180,32 +212,58 @@ async function getFutures() {
 
   const now = Date.now();
   if (futuresCache && now - futuresCachedAt < FUTURES_CACHE_TTL_MS) {
-    return { enabled: true, contracts: futuresCache, cached: true, source: 'cache' };
+    return {
+      enabled: true,
+      contracts: futuresCache,
+      cached: true,
+      source: futuresCacheSource || 'cache',
+    };
   }
 
-  let enriched;
+  let enriched = null;
   let source = 'rest+ws';
-  try {
-    const contracts = await fetchAllFutures();
-    enriched = enrichWithWs(contracts);
-  } catch (err) {
-    console.warn('[futures] REST falló, usando solo WS:', err.message);
-    enriched = contractsFromWsOnly();
-    source = 'ws';
-  }
 
-  // Si REST devolvió todo vacío pero WS tiene ask, preferir WS
-  const hasAsk = enriched.some(c => c.ask != null);
-  if (!hasAsk) {
-    const fromWs = contractsFromWsOnly();
-    if (fromWs.some(c => c.ask != null || c.bid != null || c.lastPrice != null)) {
-      enriched = fromWs;
-      source = 'ws';
+  if (preferA3First()) {
+    const fromA3 = await resolveFromA3();
+    if (fromA3) {
+      enriched = fromA3.contracts;
+      source = fromA3.source;
     }
   }
 
-  futuresCache    = enriched;
+  if (!hasQuotes(enriched)) {
+    try {
+      const contracts = await fetchAllFutures();
+      enriched = enrichWithWs(contracts);
+      source = 'rest+ws';
+    } catch (err) {
+      console.warn('[futures] REST falló, usando solo WS:', err.message);
+      enriched = contractsFromWsOnly();
+      source = 'ws';
+    }
+
+    // Si REST devolvió todo vacío pero WS Primary tiene ask, preferir WS
+    if (!hasQuotes(enriched)) {
+      const fromWs = contractsFromWsOnly();
+      if (hasQuotes(fromWs)) {
+        enriched = fromWs;
+        source = 'ws';
+      }
+    }
+
+    // Fallback A3 si todavía no hay precios (p. ej. Primary caído en Render)
+    if (!hasQuotes(enriched)) {
+      const fromA3 = await resolveFromA3();
+      if (fromA3) {
+        enriched = fromA3.contracts;
+        source = fromA3.source;
+      }
+    }
+  }
+
+  futuresCache = enriched;
   futuresCachedAt = now;
+  futuresCacheSource = source;
   return { enabled: true, contracts: enriched, cached: false, source };
 }
 
