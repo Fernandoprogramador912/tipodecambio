@@ -285,14 +285,14 @@ app.post('/api/tc-history/sync', async (req, res) => {
   }
 });
 
-// --- API: historial de proyecciones ---
-app.get('/api/projection/history', async (req, res) => {
-  try {
-    const history = await getHistory();
-    res.json({ ok: true, ...history });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
+// GET /api/projection/history era zombie (el frontend no lo usaba). 410 explícito
+// para no caer en el catch-all HTML. getHistory() sigue en GET /api/projection.
+app.get('/api/projection/history', (_req, res) => {
+  res.status(410).json({
+    ok: false,
+    error: 'Endpoint eliminado: el historial de proyección no se usa en la UI.',
+    removed: true,
+  });
 });
 
 // --- API: noticias ---

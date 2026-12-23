@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const tcHistory = require('./tcIntradayHistoryService');
+const { DIRECTION_LATERAL_PCT, classifyDirection } = require('./directionUtils');
 
 const MEMORY_FILE = path.join(__dirname, '../../data/tc-day-memory.json');
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -25,7 +26,8 @@ let supabaseRetryAt = 0; // si falta la tabla, reintentar más tarde (puede crea
 
 const OPEN_MIN = 10 * 60;
 const CLOSE_MIN = 15 * 60;
-const DIRECTION_PCT = 0.1; // |var vs cierre anterior| < 0.1% = lateral
+/** @deprecated usar DIRECTION_LATERAL_PCT de directionUtils (misma cifra) */
+const DIRECTION_PCT = DIRECTION_LATERAL_PCT;
 const MAX_HEADLINES = 15;
 
 function todayART() {
@@ -182,8 +184,8 @@ Respondé SOLO JSON: {"items":[{"i":0,"effect":"alcista|bajista|neutro","weight"
 }
 
 /**
- * Umbral asimétrico: "alcista" venía sobrediagnosticado (1/6 aciertos duros).
- * Se pide más evidencia para marcar alcista que para bajista.
+ * Umbrales alineados con el estimador (directionUtils / prompt):
+ * bajista exige señal más fuerte (hard-hit histórico pobre); alcista ≥ 0.45.
  */
 function scoreHeadlines(headlines) {
   let num = 0;
@@ -196,7 +198,7 @@ function scoreHeadlines(headlines) {
     counts[h.effect] = (counts[h.effect] || 0) + 1;
   }
   const score = den ? +(num / den).toFixed(2) : 0;
-  const label = score <= -0.2 ? 'bajista' : (score >= 0.35 ? 'alcista' : 'mixto');
+  const label = score <= -0.35 ? 'bajista' : (score >= 0.45 ? 'alcista' : 'mixto');
   return { score, label, counts };
 }
 
@@ -313,11 +315,9 @@ function laterStats(pts, artMin) {
   return { avg: +avg.toFixed(2), min: low.venta, minAt: timeLabel(low.min), close: later[later.length - 1].venta };
 }
 
+/** Dirección vs cierre anterior (canónica: directionUtils). */
 function directionVs(prev, close) {
-  if (!(prev > 0) || close == null) return { direction: null, pct: null };
-  const pct = +(((close - prev) / prev) * 100).toFixed(3);
-  if (Math.abs(pct) < DIRECTION_PCT) return { direction: 'lateral', pct };
-  return { direction: pct > 0 ? 'alcista' : 'bajista', pct };
+  return classifyDirection(prev, close);
 }
 
 function evaluateRecos(recos = [], pts) {
