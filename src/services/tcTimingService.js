@@ -5,8 +5,9 @@
  *    anterior (ponderadas por similitud, con shrinkage hacia el total para pocas muestras).
  *    De ahí salen P(el promedio del resto de la rueda queda abajo), ahorro esperado y riesgo de suba.
  * 2) Sesgo del día (estimación 09:00 + noticias de la mañana): inclina el resultado, con más peso
- *    temprano y menos a medida que avanza la rueda.
- * 3) ESPERAR solo si además el ahorro esperado supera un mínimo; si no, no hay ventaja real.
+ *    temprano y menos a medida que avanza la rueda. El tilt está acotado para no dominar el estado.
+ * 3) Señales opcionales de mercado (Δbrecha MEP/CCL, ΔTNA corta): solo si el feed responde; si falta, 0.
+ * 4) Umbrales simétricos: ESPERAR y CERRAR exigen evidencia parecida; el default es SIN VENTAJA CLARA.
  */
 
 const tcHistory = require('./tcIntradayHistoryService');
@@ -15,14 +16,19 @@ const tcOutlook = require('./tcOutlookService');
 
 const OPEN_MIN = 10 * 60;
 const CLOSE_MIN = 15 * 60;
-const WAIT_P = 0.6;
-const CLOSE_P = 0.4;
-const MIN_WAIT_GAIN = 0.5; // $/USD mínimo para que valga la pena esperar
-const MAX_WAIT_COST = -0.3; // si esperar cuesta más que esto, conviene cerrar
-const SIMILARITY_SIGMA_PCT = 0.1; // ancho de la similitud en % vs cierre anterior
-const SHRINK_K = 3; // muestras "virtuales" del total para estabilizar grupos chicos
-const NEWS_WEIGHT_OPEN = 0.6;
-const NEWS_WEIGHT_CLOSE = 0.15;
+
+/** Umbrales recalibrados (antes: WAIT 0.6 / CLOSE 0.4 / gain 0.5 / cost -0.3 → sesgo a CERRAR). */
+const WAIT_P = 0.55;
+const CLOSE_P = 0.45;
+const MIN_WAIT_GAIN = 0.25; // $/USD
+const MAX_WAIT_COST = -0.25; // $/USD simétrico
+const SIMILARITY_SIGMA_PCT = 0.12;
+const SHRINK_K = 3;
+const NEWS_WEIGHT_OPEN = 0.35; // antes 0.6: el tilt de noticias empujaba demasiado a CERRAR
+const NEWS_WEIGHT_CLOSE = 0.1;
+const TILT_SAVING_MULT = 1.0; // antes 2.0
+const MAX_DAY_TILT = 0.12;
+const MAX_MARKET_TILT = 0.08;
 const SESSIONS_TTL_MS = 10 * 60 * 1000;
 
 let sessionsCache = { key: null, at: 0, value: null };
@@ -146,11 +152,78 @@ function newsWeightAt(artMin) {
   return NEWS_WEIGHT_OPEN + (NEWS_WEIGHT_CLOSE - NEWS_WEIGHT_OPEN) * t;
 }
 
+/**
+ * Tilt acotado desde estimación/noticias. >0 favorece ESPERAR (día más bajista).
+ */
+function dayTilt(pDayBear, artMin) {
+  const raw = (pDayBear - 0.5) * newsWeightAt(artMin);
+  return Math.max(-MAX_DAY_TILT, Math.min(MAX_DAY_TILT, raw));
+}
+
+/**
+ * Señales opcionales de mercado (no rompe si falta el feed).
+ * Brecha MEP/CCL ensanchándose o ΔTNA corta positiva → presión alcista del TC → favorece CERRAR (tilt < 0).
+ * @param {{ brechaVelocityMep?: number|null, brechaVelocityCcl?: number|null, deltaTnaShort?: number|null }} signals
+ */
+function marketTilt(signals = {}) {
+  let t = 0;
+  const mepV = Number(signals.brechaVelocityMep);
+  const cclV = Number(signals.brechaVelocityCcl);
+  const dTna = Number(signals.deltaTnaShort);
+  // velocity en pp/min: ±0.05 pp/min ≈ tilt ±0.05
+  if (Number.isFinite(mepV)) t -= Math.max(-0.06, Math.min(0.06, mepV * 0.8));
+  if (Number.isFinite(cclV)) t -= Math.max(-0.04, Math.min(0.04, cclV * 0.5));
+  // ΔTNA corta en puntos: +1 pp → -0.03
+  if (Number.isFinite(dTna)) t -= Math.max(-0.05, Math.min(0.05, dTna * 0.03));
+  return Math.max(-MAX_MARKET_TILT, Math.min(MAX_MARKET_TILT, t));
+}
+
+/**
+ * Decisión final simétrica.
+ * @returns {'esperar'|'cerrar'|'indiferente'}
+ */
+function decideAction(pLower, expectedSaving, {
+  waitP = WAIT_P,
+  closeP = CLOSE_P,
+  minWaitGain = MIN_WAIT_GAIN,
+  maxWaitCost = MAX_WAIT_COST,
+} = {}) {
+  if (pLower >= waitP && expectedSaving >= minWaitGain) return 'esperar';
+  if (pLower <= closeP && expectedSaving <= maxWaitCost) return 'cerrar';
+  return 'indiferente';
+}
+
+/**
+ * Combina estado histórico + tilts y decide.
+ */
+function computeRecommendationFromState({
+  st,
+  pDayBear = 0.5,
+  artMin = OPEN_MIN + 30,
+  marketSignals = null,
+}) {
+  if (!st) return null;
+  const tiltDay = dayTilt(pDayBear, artMin);
+  const tiltMkt = marketSignals ? marketTilt(marketSignals) : 0;
+  const tilt = tiltDay + tiltMkt;
+  const pLower = Math.max(0.02, Math.min(0.98, st.pLower + tilt));
+  const expectedSaving = st.saving + TILT_SAVING_MULT * tilt * (st.scale || 0);
+  const action = decideAction(pLower, expectedSaving);
+  return {
+    action,
+    pLower: +pLower.toFixed(2),
+    expectedSaving: +expectedSaving.toFixed(2),
+    tilt: +tilt.toFixed(3),
+    tiltDay: +tiltDay.toFixed(3),
+    tiltMarket: +tiltMkt.toFixed(3),
+  };
+}
+
 function fmtMoney(n) {
   return `$${Math.abs(n).toFixed(2).replace('.', ',')}`;
 }
 
-function buildReason({ phase, morning, estimate, st, priceNow, prevClose, expectedSaving, action }) {
+function buildReason({ phase, morning, estimate, st, priceNow, prevClose, expectedSaving, action, marketNote }) {
   const parts = [];
   if (morning) {
     const c = morning.counts || {};
@@ -171,10 +244,14 @@ function buildReason({ phase, morning, estimate, st, priceNow, prevClose, expect
     parts.push(`Desde la apertura, en ${st.total} ruedas el promedio del resto del día quedó abajo en ${Math.round(st.pLower * 100)}% de los casos.`);
   }
 
+  if (marketNote) parts.push(marketNote);
+
   if (action === 'indiferente') {
     parts.push(`Esperar ahorraría ~${fmtMoney(expectedSaving)} y el riesgo de rebote es ~${fmtMoney(st.upRisk)}: cerrar ahora o más tarde da parecido.`);
   } else if (action === 'cerrar') {
     parts.push(`Esperar tiende a salir más caro (riesgo de suba ~${fmtMoney(st.upRisk)}).`);
+  } else if (action === 'esperar') {
+    parts.push(`El promedio del resto de la rueda suele quedar ~${fmtMoney(expectedSaving)} más barato.`);
   }
   return parts.join(' ');
 }
@@ -184,6 +261,29 @@ const LABELS = {
   cerrar: 'CERRAR AHORA',
   indiferente: 'SIN VENTAJA CLARA',
 };
+
+/** Lee señales live opcionales; nunca lanza ni bloquea >2.5s. */
+async function loadMarketSignals() {
+  const empty = { brechaVelocityMep: null, brechaVelocityCcl: null, deltaTnaShort: null, available: false };
+  try {
+    const { getRates } = require('./exchangeService');
+    const rates = await Promise.race([
+      getRates(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('market-signals-timeout')), 2500)),
+    ]);
+    const brechas = rates?.brechas || null;
+    // Futuros/TNA viven en /api/futures; acá solo usamos brechas si el feed FX ya las calculó.
+    const hasBrecha = brechas?.mep?.pct != null || brechas?.ccl?.pct != null;
+    return {
+      brechaVelocityMep: brechas?.mep?.velocityPpPerMin ?? null,
+      brechaVelocityCcl: brechas?.ccl?.velocityPpPerMin ?? null,
+      deltaTnaShort: null,
+      available: hasBrecha,
+    };
+  } catch {
+    return empty;
+  }
+}
 
 /**
  * @param {string} dateStr
@@ -223,14 +323,16 @@ async function getRecommendation(dateStr = memory.todayART(), { log = false, at 
       morning: morning ? { newsScore: morning.newsScore, label: morning.label, counts: morning.counts, summary: morning.summary } : null,
       recos: row?.recos || [],
       learning,
+      thresholds: { waitP: WAIT_P, closeP: CLOSE_P, minWaitGain: MIN_WAIT_GAIN, maxWaitCost: MAX_WAIT_COST },
     };
   }
 
   const refMin = phase === 'pre_open' ? OPEN_MIN + 5 : nowMin;
-  const [sessions, dayData, ant] = await Promise.all([
+  const [sessions, dayData, ant, marketSignals] = await Promise.all([
     loadPastSessions(dateStr),
     phase === 'in_progress' ? tcHistory.getDay(dateStr) : null,
     tcHistory.getCierreAnterior(dateStr).catch(() => null),
+    loadMarketSignals(),
   ]);
   const pts = dayData ? memory.sessionPoints(dayData.points).filter(p => p.min <= nowMin) : [];
   const priceNow = pts.length ? pts[pts.length - 1].venta : null;
@@ -239,25 +341,44 @@ async function getRecommendation(dateStr = memory.todayART(), { log = false, at 
 
   const st = stateStats(samplesAt(sessions, refMin), vsPrevPct);
   if (!st) {
-    return { ok: true, date: dateStr, phase, action: 'indiferente', label: LABELS.indiferente, reason: 'Todavía no hay suficientes ruedas guardadas para comparar.', learning };
+    return {
+      ok: true,
+      date: dateStr,
+      phase,
+      action: 'indiferente',
+      label: LABELS.indiferente,
+      reason: 'Todavía no hay suficientes ruedas guardadas para comparar.',
+      learning,
+      thresholds: { waitP: WAIT_P, closeP: CLOSE_P, minWaitGain: MIN_WAIT_GAIN, maxWaitCost: MAX_WAIT_COST },
+    };
   }
 
   const pEst = pBearFromEstimate(estimate);
   const pNews = pBearFromNews(morning);
   const inputs = [pEst, pNews].filter(v => v != null);
   const pDayBear = inputs.length ? inputs.reduce((a, b) => a + b, 0) / inputs.length : 0.5;
-  const tilt = (pDayBear - 0.5) * newsWeightAt(refMin);
 
-  const pLower = Math.max(0.02, Math.min(0.98, st.pLower + tilt));
-  const expectedSaving = st.saving + 2 * tilt * st.scale;
-
-  let action = 'indiferente';
-  if (pLower >= WAIT_P && expectedSaving >= MIN_WAIT_GAIN) action = 'esperar';
-  else if (pLower <= CLOSE_P && expectedSaving <= MAX_WAIT_COST) action = 'cerrar';
+  const decided = computeRecommendationFromState({
+    st,
+    pDayBear,
+    artMin: refMin,
+    marketSignals: marketSignals.available ? marketSignals : null,
+  });
+  const action = decided.action;
+  const pLower = decided.pLower;
+  const expectedSaving = decided.expectedSaving;
 
   const waitUntil = action === 'esperar' && st.minAtMedian && st.minAtMedian > memory.timeLabel(refMin + 10)
     ? st.minAtMedian
     : null;
+
+  let marketNote = null;
+  if (marketSignals.available) {
+    const bits = [];
+    if (marketSignals.brechaVelocityMep != null) bits.push(`Δbrecha MEP ${marketSignals.brechaVelocityMep > 0 ? '+' : ''}${marketSignals.brechaVelocityMep.toFixed(3)} pp/min`);
+    if (marketSignals.deltaTnaShort != null) bits.push(`ΔTNA corta ${marketSignals.deltaTnaShort > 0 ? '+' : ''}${Number(marketSignals.deltaTnaShort).toFixed(2)} pp`);
+    if (bits.length) marketNote = `Señal de mercado: ${bits.join(', ')}.`;
+  }
 
   const reco = {
     ok: true,
@@ -271,9 +392,9 @@ async function getRecommendation(dateStr = memory.todayART(), { log = false, at 
     vsPrevClose: priceNow != null && prevClose != null ? +(priceNow - prevClose).toFixed(2) : null,
     action,
     label: LABELS[action],
-    pLower: +pLower.toFixed(2),
+    pLower,
     pDayBear: +pDayBear.toFixed(2),
-    expectedSaving: +expectedSaving.toFixed(2),
+    expectedSaving,
     upRisk: +st.upRisk.toFixed(2),
     bestDrop: +st.bestDrop.toFixed(2),
     waitUntil,
@@ -281,6 +402,13 @@ async function getRecommendation(dateStr = memory.todayART(), { log = false, at 
       estimate: estimate ? { bias: estimate.todayBias, confidence: estimate.confidence, pBear: pEst } : null,
       news: morning ? { newsScore: morning.newsScore, label: morning.label, counts: morning.counts, pBear: pNews, late: morning.late } : null,
       newsWeight: +newsWeightAt(refMin).toFixed(2),
+      tiltDay: decided.tiltDay,
+      tiltMarket: decided.tiltMarket,
+      market: marketSignals.available ? {
+        brechaVelocityMep: marketSignals.brechaVelocityMep,
+        brechaVelocityCcl: marketSignals.brechaVelocityCcl,
+        deltaTnaShort: marketSignals.deltaTnaShort,
+      } : null,
     },
     state: {
       vsPrevPct: vsPrevPct != null ? +vsPrevPct.toFixed(3) : null,
@@ -289,8 +417,9 @@ async function getRecommendation(dateStr = memory.todayART(), { log = false, at 
       effectiveN: st.effectiveN,
       similar: st.similar,
     },
+    thresholds: { waitP: WAIT_P, closeP: CLOSE_P, minWaitGain: MIN_WAIT_GAIN, maxWaitCost: MAX_WAIT_COST },
     sessionsUsed: sessions.length,
-    reason: buildReason({ phase, morning, estimate, st, priceNow, prevClose, expectedSaving, action }),
+    reason: buildReason({ phase, morning, estimate, st, priceNow, prevClose, expectedSaving, action, marketNote }),
     morningSummary: morning?.summary || null,
     recos: row?.recos || [],
     learning,
@@ -303,4 +432,20 @@ async function getRecommendation(dateStr = memory.todayART(), { log = false, at 
   return reco;
 }
 
-module.exports = { getRecommendation };
+module.exports = {
+  getRecommendation,
+  // Tests / backtest
+  decideAction,
+  computeRecommendationFromState,
+  stateStats,
+  samplesAt,
+  dayTilt,
+  marketTilt,
+  pBearFromEstimate,
+  pBearFromNews,
+  newsWeightAt,
+  WAIT_P,
+  CLOSE_P,
+  MIN_WAIT_GAIN,
+  MAX_WAIT_COST,
+};

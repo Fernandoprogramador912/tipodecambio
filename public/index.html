@@ -3025,16 +3025,20 @@
   function renderLearned(learned, currentBias) {
     if (!learned || !learned.evaluated) return '';
     const biasName = { alcista: 'Alcista', bajista: 'Bajista', lateral: 'Lateral', mixto: 'Mixto' };
+    const lateralBand = learned.lateralPct != null ? learned.lateralPct : 0.1;
+    const dirNote = `Dirección = cierre vs cierre hábil anterior (±${String(lateralBand).replace('.', ',')}% = lateral). Hard = misma dirección · Soft = cuenta parciales a mitad.`;
     const cards = ['alcista', 'bajista', 'lateral'].map(key => {
       const b = learned.byBias?.[key];
       if (!b) {
         return `<div class="outlook-learn-card"><div class="k">Si dijimos ${biasName[key]}</div><div class="s">Sin ruedas evaluadas.</div></div>`;
       }
       const current = currentBias === key ? ' is-current' : '';
+      const hard = b.hardHitPct != null ? b.hardHitPct : Math.round(((b.acierto || 0) / (b.n || 1)) * 100);
+      const soft = b.softHitPct != null ? b.softHitPct : b.hitPct;
       return `<div class="outlook-learn-card${current}">
         <div class="k">Si dijimos ${biasName[key]}</div>
-        <div class="n">${b.hitPct}%</div>
-        <div class="s">${b.acierto} ${b.acierto === 1 ? 'acierto' : 'aciertos'} · ${b.parcial} ${b.parcial === 1 ? 'parcial' : 'parciales'} · ${b.error} ${b.error === 1 ? 'error' : 'errores'} · ${b.n} ruedas${b.avgChangePct != null ? ` · promedio ${fmtSignedPct(b.avgChangePct)}` : ''}</div>
+        <div class="n">${hard}% <span style="font-size:.55em;font-weight:600;opacity:.75">hard</span></div>
+        <div class="s">Soft ${soft}% · ${b.acierto} ${b.acierto === 1 ? 'acierto' : 'aciertos'} · ${b.parcial} ${b.parcial === 1 ? 'parcial' : 'parciales'} · ${b.error} ${b.error === 1 ? 'error' : 'errores'} · ${b.n} ruedas${b.avgChangePct != null ? ` · promedio ${fmtSignedPct(b.avgChangePct)}` : ''}</div>
       </div>`;
     }).join('');
 
@@ -3086,6 +3090,7 @@
     return `
       <div class="outlook-learn">
         <div class="outlook-learn-head">Con lo ya guardado · ${learned.evaluated} ruedas con estimación y resultado</div>
+        <p class="outlook-learn-line" style="margin:0 0 .35rem;opacity:.85">${dirNote}</p>
         <div class="outlook-learn-grid">${cards}</div>
         ${outcomeHtml}
         ${afterHtml}
@@ -3298,24 +3303,38 @@
             <span class="h-snip">${escHtml(snippetText(d.todaySummary))}</span>
           </div>`;
       }).join('');
-      const todayRate = st.todayPct != null
-        ? `${st.todayPct}% (${st.todayEvaluated || 0} eval.)`
+      const softToday = st.todaySoftPct != null ? st.todaySoftPct : st.todayPct;
+      const hardToday = st.todayHardPct;
+      const softNext = st.nextDaysSoftPct != null ? st.nextDaysSoftPct : st.nextDaysPct;
+      const hardNext = st.nextDaysHardPct;
+      const todayRate = softToday != null
+        ? `soft ${softToday}%${hardToday != null ? ` · hard ${hardToday}%` : ''} (${st.todayEvaluated || 0} eval.)`
         : '— (sin evaluados aún)';
-      const nextRate = st.nextDaysPct != null
-        ? `${st.nextDaysPct}% (${st.nextDaysEvaluated || 0} eval.)`
+      const nextRate = softNext != null
+        ? `soft ${softNext}%${hardNext != null ? ` · hard ${hardNext}%` : ''} (${st.nextDaysEvaluated || 0} eval.)`
         : '—';
       const pendingNote = st.todayPending
         ? ` · ${st.todayPending} pendiente${st.todayPending > 1 ? 's' : ''} (no entran en la tasa)`
         : '';
+      const byBias = st.byBias || {};
+      const biasBits = ['alcista', 'bajista', 'lateral'].map(k => {
+        const b = byBias[k];
+        if (!b?.n) return null;
+        return `${biasShort[k]} hard ${b.hardHitPct}% / soft ${b.softHitPct ?? b.hitPct}% (n=${b.n})`;
+      }).filter(Boolean).join(' · ');
+      const dirRef = data.directionRef === 'prev_close' || st.directionRef === 'prev_close'
+        ? 'vs cierre anterior'
+        : 'dirección unificada';
       host.innerHTML = `
         <div class="outlook-stats" style="margin:0 0 .4rem">
-          ${data.days.length} estimación${data.days.length === 1 ? '' : 'es'}
+          ${data.days.length === 1 ? '1 estimación' : `${data.days.length} estimaciones`}
           · ${formatStoredDay(outlookHistRange.from)} → ${formatStoredDay(outlookHistRange.to)}
-          · Acierto día: ${todayRate}${pendingNote}
-          · Acierto 2-5d: ${nextRate}
+          · Día (${dirRef}): ${todayRate}${pendingNote}
+          · 2-5d: ${nextRate}
         </div>
+        ${biasBits ? `<div class="outlook-stats" style="margin:0 0 .4rem">Por bias predicho: ${biasBits}</div>` : ''}
         <div class="outlook-hist-compact">${rows}</div>
-        <div class="outlook-stats">Solo estimaciones pre-rueda. Pendiente = rueda de ese día aún no cerró. Acierto = misma dirección · Parcial = uno lateral · Error = opuesta.</div>`;
+        <div class="outlook-stats">Solo estimaciones pre-rueda. Dirección = cierre vs cierre hábil anterior. Hard = misma dirección · Soft = acierto + ½ parcial · Pendiente = rueda aún no cerró.</div>`;
       host.querySelectorAll('[data-outlook-date]').forEach(node => {
         const open = () => {
           closeOutlookHistPanel();
@@ -3858,11 +3877,18 @@
     if (d.morningSummary) card.title = `Noticias de la mañana: ${d.morningSummary}`;
 
     const l = d.learning || {};
+    const thr = d.thresholds;
+    const thrNote = thr
+      ? ` Umbrales: ESPERAR P≥${Math.round(thr.waitP * 100)}% y ≥$${Number(thr.minWaitGain).toFixed(2)} · CERRAR P≤${Math.round(thr.closeP * 100)}% y ≤$${Number(thr.maxWaitCost).toFixed(2)}.`
+      : '';
+    const savedNote = l.savedByWaiting != null && l.recoEvaluated
+      ? ` Ahorro acumulado al ESPERAR: ${l.savedByWaiting >= 0 ? '+' : ''}$${Number(l.savedByWaiting).toFixed(2)}/USD.`
+      : '';
     const track = l.recoEvaluated
-      ? `Recomendaciones evaluadas: ${l.recoHits}/${l.recoEvaluated} acertadas (${l.recoHitPct}%).`
+      ? `Recomendaciones evaluadas: ${l.recoHits}/${l.recoEvaluated} acertadas (${l.recoHitPct}%).${savedNote}`
       : 'Todavía sin recomendaciones evaluadas (se miden al cierre de cada rueda).';
     document.getElementById('recoFoot').textContent =
-      `Aprendiendo: ${d.sessionsUsed ?? '—'} ruedas de precios · ${l.newsDays ?? 0} días con noticias guardadas. ${track} Orientativo, no garantiza el movimiento.`;
+      `Aprendiendo: ${d.sessionsUsed ?? '—'} ruedas de precios · ${l.newsDays ?? 0} días con noticias guardadas. ${track}${thrNote} Orientativo, no garantiza el movimiento.`;
   }
 
   async function fetchReco() {

@@ -10,6 +10,14 @@ const ARGENTINA_FX_CONTEXT = require('../data/argentinaFxContext');
 const tcHistory = require('./tcIntradayHistoryService');
 const newsArchive = require('./newsArchiveService');
 const dayMemory = require('./tcDayMemoryService');
+const {
+  DIRECTION_LATERAL_PCT,
+  DIRECTION_REF,
+  classifyDirection,
+  verdict,
+  packBiasBucket,
+  tallyScores,
+} = require('./directionUtils');
 
 const STORE_FILE = path.join(__dirname, '../../data/tc-outlook.json');
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -486,15 +494,16 @@ ${todaySummaryHint}
 Si aparece lastPriceSoFar, NO es cierre oficial.
 
 REGLAS PARA todayBias (lo usa alguien que decide a qué hora comprar dólares):
-- Base: morningNews + newsCalibration + similarDays. Con rueda abierta, también precio vs today.cierreAnterior.
-- newsCalibration es empírico: si "alcista" de la mañana suele terminar lateral/bajista, NO repitas alcista con confianza alta.
-- Umbrales (salvo evidencia concreta en contra que cites en drivers):
-  · newsScore <= -0.2 → bajista
+- Medimos acierto vs CIERRE ANTERIOR (no vs apertura). Alcista = cierre > prevClose+${DIRECTION_LATERAL_PCT}%; bajista = cierre < prevClose−${DIRECTION_LATERAL_PCT}%; resto lateral.
+- Base: morningNews + newsCalibration + similarDays + estimateTrack. Con rueda abierta, también precio vs today.cierreAnterior.
+- newsCalibration es empírico: si "alcista"/"bajista" de la mañana suele fallar el hard-hit, NO copies esa etiqueta con confianza alta.
+- Umbrales (salvo evidencia concreta de HOY que cites en drivers):
+  · newsScore <= -0.35 → bajista (el umbral es más estricto: bajista venía con hard-hit ~0%)
   · newsScore >= 0.45 → alcista
-  · entre -0.2 y 0.45 → lateral (el default correcto en estos mercados)
+  · entre -0.35 y 0.45 → lateral (default correcto)
 - Deuda/reservas/"incertidumbre" estructurales NO alcanzan. Notas "qué es el riesgo país" tampoco.
-- Superávit comercial / récord exportador pesan bajista aunque haya ruido de riesgo país.
-- No hay sesgo alcista por defecto. Si estimateTrack muestra varios errores alcistas seguidos, corregí a lateral o bajista.
+- Superávit comercial / récord exportador pesan bajista solo si newsScore ya es ≤ -0.35 o hay titulares concretos de oferta/liquidación de HOY.
+- No hay sesgo alcista ni bajista por defecto. Si estimateTrack muestra errores seguidos del mismo bias, corregí a lateral.
 - confidence > 65 solo si noticias + días similares apuntan igual; > 80 casi nunca.
 - En drivers citá titulares concretos (con medio) que sostienen el sesgo.
 ${ARGENTINA_FX_CONTEXT}`,
@@ -531,6 +540,54 @@ ${JSON.stringify(context)}`,
   const content = res.data?.choices?.[0]?.message?.content;
   if (!content) throw new Error('OpenAI no devolvió contenido');
   return parseAnalysis(content);
+}
+
+/**
+ * Post-proceso de estimaciones: evita bajista/alcista frágiles que históricamente
+ * fallan el hard-hit (p. ej. bajista 0/8 en scoring open→close; ~25% vs prevClose).
+ * No inventa sesgo: solo suaviza a lateral cuando la evidencia de la mañana es débil.
+ */
+function applyEstimateGuardrails(analysis, context) {
+  if (!analysis?.todayBias) return analysis;
+  const newsScore = context?.morningNews?.newsScore;
+  const track = Array.isArray(context?.estimateTrack) ? context.estimateTrack : [];
+  const cal = context?.newsCalibration || {};
+  const out = { ...analysis, nextDays: { ...(analysis.nextDays || {}) } };
+  const softReasons = [];
+
+  const recentFail = (bias) => track.filter(t => t.predicted === bias && (t.verdict === 'error' || t.verdict === 'parcial')).length;
+  const hardHitOf = (bucket) => (bucket?.n >= 4 ? bucket.hardHitPct : null);
+
+  if (out.todayBias === 'bajista') {
+    const weakNews = newsScore == null || newsScore > -0.35;
+    const poorCal = hardHitOf(cal.whenNewsBajista) != null && hardHitOf(cal.whenNewsBajista) < 35;
+    const streak = recentFail('bajista') >= 2;
+    if ((weakNews && (poorCal || streak || (out.confidence || 0) < 80)) || (weakNews && newsScore > -0.2)) {
+      softReasons.push('bajista_sin_señal_fuerte');
+      out.todayBias = 'lateral';
+      out.confidence = Math.min(Number(out.confidence) || 55, 58);
+    }
+  }
+
+  if (out.todayBias === 'alcista') {
+    const weakNews = newsScore == null || newsScore < 0.45;
+    const poorCal = hardHitOf(cal.whenNewsAlcista) != null && hardHitOf(cal.whenNewsAlcista) < 40;
+    const streak = recentFail('alcista') >= 2;
+    if (weakNews && (poorCal || streak) && (out.confidence || 0) < 80) {
+      softReasons.push('alcista_calibracion_baja');
+      out.todayBias = 'lateral';
+      out.confidence = Math.min(Number(out.confidence) || 55, 58);
+    }
+  }
+
+  // Misma lógica suave para el horizonte 2-5d si copia el bias frágil sin track.
+  if (out.nextDays?.bias === 'bajista' && (newsScore == null || newsScore > -0.35) && recentFail('bajista') >= 2) {
+    out.nextDays = { ...out.nextDays, bias: 'lateral' };
+    softReasons.push('next_bajista_suavizado');
+  }
+
+  if (softReasons.length) out.guardrails = softReasons;
+  return out;
 }
 
 /** Detecta redactado de “día cerrado” cuando la rueda todavía está abierta. */
@@ -732,6 +789,10 @@ async function generateOutlook(dateStr = todayART(), opts = {}) {
     }
   }
 
+  if (kind === 'estimate') {
+    analysis = applyEstimateGuardrails(analysis, context);
+  }
+
   analysis.kind = kind;
   analysis.source = source;
   const at = new Date().toISOString();
@@ -760,26 +821,6 @@ async function generateOutlook(dateStr = todayART(), opts = {}) {
     sessionPhase: context.sessionPhase,
     nowART: context.nowART,
     runPolicy: policy,
-  };
-}
-
-function packBiasBucket(rows) {
-  const n = rows.length;
-  if (!n) return null;
-  const acierto = rows.filter(r => r.verdict === 'acierto').length;
-  const parcial = rows.filter(r => r.verdict === 'parcial').length;
-  const error = rows.filter(r => r.verdict === 'error').length;
-  const pcts = rows.map(r => r.changePct).filter(v => v != null && Number.isFinite(Number(v)));
-  const avg = pcts.length
-    ? +((pcts.reduce((a, b) => a + Number(b), 0) / pcts.length).toFixed(2))
-    : null;
-  return {
-    n,
-    acierto,
-    parcial,
-    error,
-    hitPct: Math.round(((acierto + parcial * 0.5) / n) * 100),
-    avgChangePct: avg,
   };
 }
 
@@ -849,6 +890,8 @@ async function learnedBrief(dateStr) {
 
   return {
     evaluated: recent.length,
+    directionRef: DIRECTION_REF,
+    lateralPct: DIRECTION_LATERAL_PCT,
     byBias: {
       alcista: packBiasBucket(buckets.alcista),
       bajista: packBiasBucket(buckets.bajista),
@@ -941,24 +984,26 @@ async function getOutlook(dateStr = todayART(), { view = 'estimate' } = {}) {
   };
 }
 
-const LATERAL_PCT = 0.15; // |var| < 0.15% = lateral
-
+/** Compat: bias + pct desde classifyDirection canónica. */
 function classifyMove(from, to) {
-  if (from == null || to == null || !(from > 0)) return null;
-  const pct = +(((to - from) / from) * 100).toFixed(3);
-  if (Math.abs(pct) < LATERAL_PCT) return { bias: 'lateral', pct };
-  return { bias: pct > 0 ? 'alcista' : 'bajista', pct };
-}
-
-function verdict(predicted, actual) {
-  if (!predicted || !actual) return 'pendiente';
-  if (predicted === actual) return 'acierto';
-  if (predicted === 'lateral' || actual === 'lateral') return 'parcial';
-  return 'error';
+  const move = classifyDirection(from, to);
+  if (!move.direction) return null;
+  return { bias: move.direction, pct: move.pct };
 }
 
 let sessionMapCache = { at: 0, value: null };
 const SESSION_MAP_TTL_MS = 60_000;
+
+function sessionEntryFromSummary(s) {
+  if (s?.close == null) return null;
+  const prevClose = s.cierreAnterior?.cierreValor ?? null;
+  return {
+    open: s.open ?? null,
+    close: s.close,
+    prevClose,
+    prevCloseDate: s.cierreAnterior?.cierreFecha || null,
+  };
+}
 
 async function sessionMap() {
   const now = Date.now();
@@ -968,15 +1013,13 @@ async function sessionMap() {
   const index = await tcHistory.listDays();
   const dates = (index.days || []).map(d => d.date).sort();
   const map = {};
-  // Solo open/close: usamos getDay (más liviano) + compute vía summary, en paralelo por lotes
   const batchSize = 8;
   for (let i = 0; i < dates.length; i += batchSize) {
     const slice = dates.slice(i, i + batchSize);
     await Promise.all(slice.map(async (d) => {
       const s = await tcHistory.getDaySummary(d);
-      if (s?.close != null && s?.open != null) {
-        map[d] = { open: s.open, close: s.close };
-      }
+      const entry = sessionEntryFromSummary(s);
+      if (entry) map[d] = entry;
     }));
   }
   const value = { dates, map };
@@ -993,9 +1036,8 @@ async function sessionsForScore(dateStr) {
   const map = {};
   await Promise.all(need.map(async (d) => {
     const s = await tcHistory.getDaySummary(d);
-    if (s?.close != null && s?.open != null) {
-      map[d] = { open: s.open, close: s.close };
-    }
+    const entry = sessionEntryFromSummary(s);
+    if (entry) map[d] = entry;
   }));
   return { dates, map };
 }
@@ -1023,19 +1065,24 @@ async function scoreOne(row, sessions = null) {
   const { dates, map } = sessions || await sessionsForScore(dateStr);
   const here = map[dateStr];
 
-  let todayEval = { predicted: predictedToday, actual: null, verdict: 'pendiente', changePct: null };
-  if (here && dateStr < today) {
-    const move = classifyMove(here.open, here.close);
+  // Dirección del día = cierre vs cierre hábil anterior (misma definición que tc_day_memory).
+  const ref = here?.prevClose != null && here.prevClose > 0 ? here.prevClose : null;
+  let todayEval = {
+    predicted: predictedToday,
+    actual: null,
+    verdict: 'pendiente',
+    changePct: null,
+    directionRef: DIRECTION_REF,
+    lateralPct: DIRECTION_LATERAL_PCT,
+    prevClose: ref,
+    open: here?.open ?? null,
+    close: here?.close ?? null,
+  };
+  const dayClosed = (dateStr < today) || (dateStr === today && minutesNow >= 15 * 60);
+  if (here && dayClosed && ref != null) {
+    const move = classifyMove(ref, here.close);
     todayEval = {
-      predicted: predictedToday,
-      actual: move?.bias || null,
-      verdict: verdict(predictedToday, move?.bias),
-      changePct: move?.pct ?? null,
-    };
-  } else if (here && dateStr === today && minutesNow >= 15 * 60) {
-    const move = classifyMove(here.open, here.close);
-    todayEval = {
-      predicted: predictedToday,
+      ...todayEval,
       actual: move?.bias || null,
       verdict: verdict(predictedToday, move?.bias),
       changePct: move?.pct ?? null,
@@ -1047,6 +1094,7 @@ async function scoreOne(row, sessions = null) {
   if (here && later.length >= 2) {
     const evalDate = later[Math.min(2, later.length - 1)];
     const laterClose = map[evalDate]?.close;
+    // Horizonte multi-día: cierre de hoy → cierre de D+n (misma banda lateral).
     const move = classifyMove(here.close, laterClose);
     nextEval = {
       predicted: predictedNext,
@@ -1054,6 +1102,8 @@ async function scoreOne(row, sessions = null) {
       verdict: verdict(predictedNext, move?.bias),
       changePct: move?.pct ?? null,
       evaluatedDate: evalDate,
+      directionRef: DIRECTION_REF,
+      lateralPct: DIRECTION_LATERAL_PCT,
     };
   }
 
@@ -1061,30 +1111,7 @@ async function scoreOne(row, sessions = null) {
 }
 
 function tally(rows) {
-  const acc = {
-    today: { acierto: 0, parcial: 0, error: 0, pendiente: 0 },
-    nextDays: { acierto: 0, parcial: 0, error: 0, pendiente: 0 },
-  };
-  for (const r of rows) {
-    acc.today[r.score?.today?.verdict || 'pendiente']++;
-    acc.nextDays[r.score?.nextDays?.verdict || 'pendiente']++;
-  }
-  const rate = (g) => {
-    const done = g.acierto + g.parcial + g.error;
-    return done ? +(((g.acierto + g.parcial * 0.5) / done) * 100).toFixed(0) : null;
-  };
-  const todayDone = acc.today.acierto + acc.today.parcial + acc.today.error;
-  const nextDone = acc.nextDays.acierto + acc.nextDays.parcial + acc.nextDays.error;
-  return {
-    ...acc,
-    todayPct: rate(acc.today),
-    nextDaysPct: rate(acc.nextDays),
-    todayEvaluated: todayDone,
-    nextDaysEvaluated: nextDone,
-    todayPending: acc.today.pendiente,
-    nextDaysPending: acc.nextDays.pendiente,
-    total: rows.length,
-  };
+  return tallyScores(rows);
 }
 
 async function listStored() {
@@ -1129,9 +1156,8 @@ async function getOutlookHistory({ from = null, to = null } = {}) {
   const map = {};
   await Promise.all([...need].map(async (d) => {
     const s = await tcHistory.getDaySummary(d);
-    if (s?.close != null && s?.open != null) {
-      map[d] = { open: s.open, close: s.close };
-    }
+    const entry = sessionEntryFromSummary(s);
+    if (entry) map[d] = entry;
   }));
   const sessions = { dates, map };
 
@@ -1156,6 +1182,8 @@ async function getOutlookHistory({ from = null, to = null } = {}) {
     ok: true,
     days: scored,
     stats: tally(scored),
+    directionRef: DIRECTION_REF,
+    lateralPct: DIRECTION_LATERAL_PCT,
     startDate: startFloor,
     from: fromDate,
     to: toDate || (scored[0]?.date || null),
@@ -1174,4 +1202,11 @@ module.exports = {
   getStoredOutlook: getStored,
   hasOpenAI,
   todayART,
+  // Expuestos para tests / backtest
+  applyEstimateGuardrails,
+  scoreOne,
+  classifyMove,
+  verdict,
+  packBiasBucket,
+  tally,
 };
