@@ -3521,7 +3521,8 @@
     const contracts = Array.isArray(data.contracts) ? data.contracts : [];
 
     if (meta) {
-      const src = data.source === 'ws' ? ' · WS'
+      const src = data.source === 'a3' ? ' · A3'
+        : data.source === 'ws' ? ' · WS'
         : data.source === 'cache' || data.cached ? ' · cache'
         : data.source === 'rest+ws' ? ' · REST+WS' : '';
       const when = fetchedAt
@@ -3539,11 +3540,23 @@
       return;
     }
 
-    if (offline) offline.hidden = true;
-
     if (contracts.length === 0) {
+      if (offline) {
+        offline.hidden = false;
+        offline.textContent = 'Sin contratos de futuros disponibles.';
+      }
       body.innerHTML = `<tr><td colspan="5" class="na">Sin contratos</td></tr>`;
       return;
+    }
+
+    const hasAnyQuote = contracts.some(c => c.ask != null || c.bid != null || c.lastPrice != null);
+    if (!hasAnyQuote) {
+      if (offline) {
+        offline.hidden = false;
+        offline.textContent = 'Sin cotización de futuros por ahora. Reintentando…';
+      }
+    } else if (offline) {
+      offline.hidden = true;
     }
 
     body.innerHTML = contracts.map(c => {
@@ -3586,7 +3599,10 @@
       const json = await res.json();
       if (!json.ok) throw new Error(json.error || 'Futuros no disponibles');
       const ms = Math.round(performance.now() - t0);
-      const src = json.data?.source === 'ws' ? 'Fut WS' : json.data?.source === 'rest+ws' ? 'Fut REST' : 'Futuros';
+      const src = json.data?.source === 'a3' ? 'Fut A3'
+        : json.data?.source === 'ws' ? 'Fut WS'
+        : json.data?.source === 'rest+ws' ? 'Fut REST'
+        : 'Futuros';
       updateFeedStatus({ feed: src, latencyMs: ms });
       renderFutures(json.data, json.fetchedAt);
     } catch (err) {

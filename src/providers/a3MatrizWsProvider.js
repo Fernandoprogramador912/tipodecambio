@@ -1,21 +1,28 @@
 /**
- * Cotización "Últ" del encabezado Dólar USA en A3 (visordeprecios.a3mercados.com.ar).
- * No es DLR/MAY26: es el instrumento DLR/SPOT (security id rx_DDF_DLR_SPOT).
+ * Cotización A3 Matriz (visordeprecios.a3mercados.com.ar):
+ * - DLR/SPOT (encabezado Dólar USA) para el mayorista
+ * - Futuros DLR a 12 meses (bid/ask/último) para el panel del dashboard
  *
  * El host viejo matbarofex.primary.ventures/ws responde 301 hacia este visor.
  * El cliente `ws` no sigue redirects: hay que usar la URL nueva o perseguir el Location.
  *
  * Protocolo Matriz DMA (mismo que la web):
- *   enviar: { _req:"S", topicType:"md", topics:["md.rx_DDF_DLR_SPOT"], replace:false }
- *   en rueda: último en el campo 6
- *   fuera de rueda: cierre del día en el campo 15 y cierre anterior en el 19
- *   ej. M:rx_DDF_DLR_SPOT|...|1618|2026-12-16|||1625|2026-12-15
+ *   enviar: { _req:"S", topicType:"md", topics:[...], replace:false }
+ *   campos tick M: (pipe-separated):
+ *     3 = bid (BI), 4 = ask (OF), 6 = último, 7 = fecha último
+ *     fuera de rueda: cierre del día en 15/16 y cierre anterior en 19/20
+ *   ej. M:rx_DDF_DLR_DIC26|...|1629|1629.5|...|1629.5|2026-12-23T16:14:10Z|...
+ *
+ * En Vercel (serverless) no hay WS persistente: getFutures usa fetchFuturesSnapshot()
+ * (conexión corta por request). En Render/local el WS largo mantiene el cache.
  */
 
 const WebSocket = require('ws');
 const axios = require('axios');
+const { nearestContracts } = require('./dlrUtils');
 
 const DEFAULT_WS = 'wss://visordeprecios.a3mercados.com.ar/ws';
+const FUTURES_MONTHS = 12;
 
 function normalizeWsBase(raw) {
   if (!raw) return DEFAULT_WS;
@@ -41,6 +48,9 @@ let cache = {
   updatedAt: 0,
 };
 
+/** @type {Map<string, { symbol: string, lastPrice: number|null, bid: number|null, ask: number|null, asOf: string|null, updatedAt: number }>} */
+const futuresCache = new Map();
+
 let ws = null;
 let reconnectTimer = null;
 let connecting = false;
@@ -55,6 +65,8 @@ const WS_WATCHDOG_MS = 30_000;
 const WS_MAX_SESSION_MS = Number(process.env.A3_WS_MAX_SESSION_MS) || 20 * 60_000;
 
 /** Campos en tick M: (pipe-separated). Índices verificados con A3 en vivo. */
+const BID_FIELD_INDEX = 3;
+const ASK_FIELD_INDEX = 4;
 const LST_FIELD_INDEX = 6;
 const LSTD_FIELD_INDEX = 7;
 /** Fuera de rueda el último operado viene vacío y el cierre del día está acá. */
@@ -87,10 +99,43 @@ function asOfIso(asOf) {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+function topicIdOf(topic) {
+  return String(topic || '').replace(/^md\./, '');
+}
+
+/** md.rx_DDF_DLR_DIC26 / rx_DDF_DLR_DIC26 → DLR/DIC26 */
+function symbolFromSecurityId(securityId) {
+  const id = topicIdOf(securityId);
+  if (id === 'rx_DDF_DLR_SPOT') return 'DLR/SPOT';
+  const m = id.match(/^rx_DDF_DLR_([A-Z]{3}\d{2})$/);
+  return m ? `DLR/${m[1]}` : null;
+}
+
+function topicForSymbol(symbol) {
+  if (symbol === 'DLR/SPOT') return 'md.rx_DDF_DLR_SPOT';
+  const m = String(symbol || '').match(/^DLR\/([A-Z]{3}\d{2})$/);
+  return m ? `md.rx_DDF_DLR_${m[1]}` : null;
+}
+
+function listFuturesSymbols() {
+  return nearestContracts(FUTURES_MONTHS);
+}
+
+function futuresMdTopics() {
+  return listFuturesSymbols().map(topicForSymbol).filter(Boolean);
+}
+
+function subscribeTopics() {
+  const futures = futuresMdTopics().filter(t => t !== MD_TOPIC);
+  return [MD_TOPIC, ...futures];
+}
+
 function parseMarketDataTick(line) {
   if (!line || !line.startsWith('M:')) return null;
   const parts = line.split('|');
   const topic = parts[0].slice(2);
+  const bid = parsePositive(parts[BID_FIELD_INDEX]);
+  const ask = parsePositive(parts[ASK_FIELD_INDEX]);
   const live = parsePositive(parts[LST_FIELD_INDEX]);
   const liveAsOf = parts[LSTD_FIELD_INDEX]?.trim() || null;
   const today = todayART();
@@ -105,16 +150,19 @@ function parseMarketDataTick(line) {
     .sort((a, b) => b.date.localeCompare(a.date))[0] || null;
 
   const price = live ?? todaySettle?.price ?? prev?.price ?? null;
-  if (price == null) return null;
+  if (price == null && bid == null && ask == null) return null;
 
-  const fromClose = live == null;
+  const fromClose = live == null && price != null;
   const asOf = live
     ? (liveAsOf || null)
     : (todaySettle?.date || prev?.date || null);
 
   return {
     topic,
+    symbol: symbolFromSecurityId(topic),
     price,
+    bid,
+    ask,
     asOf,
     closePrice: prev?.price ?? null,
     closeDate: prev?.date ?? null,
@@ -122,14 +170,27 @@ function parseMarketDataTick(line) {
   };
 }
 
-function applyTick(tick) {
-  const topicId = MD_TOPIC.replace(/^md\./, '');
+function applyFuturesTick(tick) {
+  if (!tick?.symbol || !/^DLR\/[A-Z]{3}\d{2}$/.test(tick.symbol)) return;
+  const prev = futuresCache.get(tick.symbol);
+  futuresCache.set(tick.symbol, {
+    symbol: tick.symbol,
+    lastPrice: tick.price ?? prev?.lastPrice ?? null,
+    bid: tick.bid ?? prev?.bid ?? null,
+    ask: tick.ask ?? prev?.ask ?? null,
+    asOf: tick.asOf || prev?.asOf || null,
+    updatedAt: Date.now(),
+  });
+}
+
+function applySpotTick(tick) {
+  const topicId = topicIdOf(MD_TOPIC);
   if (!tick || tick.topic !== topicId) return;
 
   cache = {
     price: tick.price,
-    bid: cache.bid,
-    ask: cache.ask,
+    bid: tick.bid ?? cache.bid,
+    ask: tick.ask ?? cache.ask,
     asOf: tick.asOf,
     closePrice: tick.closePrice ?? cache.closePrice,
     closeDate: tick.closeDate ?? cache.closeDate,
@@ -138,12 +199,20 @@ function applyTick(tick) {
     updatedAt: Date.now(),
   };
 
-  if (!tick.fromClose) {
+  if (!tick.fromClose && tick.price != null) {
     try {
       const { maybeRecordTick } = require('../services/tcIntradayRecorderService');
       maybeRecordTick(tick.price, tick.asOf);
     } catch { /* noop */ }
   }
+}
+
+function applyTick(tick) {
+  if (!tick) return;
+  if (tick.symbol && /^DLR\/[A-Z]{3}\d{2}$/.test(tick.symbol)) {
+    applyFuturesTick(tick);
+  }
+  applySpotTick(tick);
 }
 
 function touchActivity() {
@@ -200,39 +269,59 @@ function forceReconnect() {
   scheduleReconnect(500);
 }
 
+function ingestRawMessage(raw) {
+  const text = raw.toString().trim();
+  if (!text) return 0;
+
+  let applied = 0;
+  const lines = [];
+  if (text.startsWith('[')) {
+    try { lines.push(...JSON.parse(text)); } catch { /* ignore */ }
+  } else if (text.startsWith('M:')) {
+    lines.push(text);
+  } else if (text.includes('M:')) {
+    lines.push(text.slice(text.indexOf('M:')).split('\n')[0]);
+  }
+
+  for (const line of lines) {
+    const tick = parseMarketDataTick(line);
+    if (!tick) continue;
+    applyTick(tick);
+    applied += 1;
+  }
+  return applied;
+}
+
 function handleMessage(raw) {
   touchActivity();
-  const text = raw.toString().trim();
-  if (!text) return;
-
-  const topicId = MD_TOPIC.replace(/^md\./, '');
-
-  // Snapshot inicial: ["M:rx_DDF_DLR_SPOT|..."]
-  if (text.startsWith('[')) {
-    try {
-      for (const line of JSON.parse(text)) {
-        applyTick(parseMarketDataTick(line));
-      }
-    } catch { /* ignore */ }
-    return;
-  }
-
-  // Actualizaciones en vivo: M:rx_DDF_DLR_SPOT|... (sin array)
-  if (text.startsWith('M:')) {
-    applyTick(parseMarketDataTick(text));
-    return;
-  }
-
-  // A veces viene prefijado (ej. en reenvíos)
-  const line = text.includes('M:') ? text.slice(text.indexOf('M:')) : null;
-  if (line?.startsWith(`M:${topicId}`)) {
-    applyTick(parseMarketDataTick(line.split('\n')[0]));
-  }
+  ingestRawMessage(raw);
 }
 
 function scheduleReconnect(ms = 5000) {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, ms);
+}
+
+async function resolveSession() {
+  const origin = wsBase.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:').replace(/\/ws$/, '');
+  const profile = await axios.get(`${origin}/api/v2/profile`, {
+    timeout: 8000,
+    maxRedirects: 5,
+  });
+  const csrf = profile.data?.csrfToken || '';
+  const finalOrigin = (() => {
+    try {
+      return new URL(profile.request?.res?.responseUrl || `${origin}/`).origin;
+    } catch {
+      return origin;
+    }
+  })();
+  const redirectedBase = normalizeWsBase(`${finalOrigin}/ws`);
+  if (redirectedBase !== wsBase) {
+    console.warn(`[A3-WS] Host actualizado → ${redirectedBase}`);
+    wsBase = redirectedBase;
+  }
+  return { csrf, finalOrigin };
 }
 
 async function connect() {
@@ -246,25 +335,9 @@ async function connect() {
       ws = null;
     }
 
-    const origin = wsBase.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:').replace(/\/ws$/, '');
-    const profile = await axios.get(`${origin}/api/v2/profile`, {
-      timeout: 8000,
-      maxRedirects: 5,
-    });
-    const csrf = profile.data?.csrfToken || '';
-    const finalOrigin = (() => {
-      try {
-        return new URL(profile.request?.res?.responseUrl || `${origin}/`).origin;
-      } catch {
-        return origin;
-      }
-    })();
-    const redirectedBase = normalizeWsBase(`${finalOrigin}/ws`);
-    if (redirectedBase !== wsBase) {
-      console.warn(`[A3-WS] Host actualizado → ${redirectedBase}`);
-      wsBase = redirectedBase;
-    }
+    const { csrf, finalOrigin } = await resolveSession();
     const url = `${wsBase}?session_id=&conn_id=`;
+    const topics = subscribeTopics();
 
     ws = new WebSocket(url, {
       headers: {
@@ -296,10 +369,10 @@ async function connect() {
       ws.send(JSON.stringify({
         _req: 'S',
         topicType: 'md',
-        topics: [MD_TOPIC],
+        topics,
         replace: false,
       }));
-      console.log(`[A3-WS] Suscrito a ${MD_TOPIC} (Últ Dólar USA en pantalla)`);
+      console.log(`[A3-WS] Suscrito a SPOT + ${topics.length - 1} futuros DLR`);
     });
 
     ws.on('message', handleMessage);
@@ -329,6 +402,7 @@ async function connect() {
 const LIVE_FRESH_MS = 5 * 60 * 1000;
 /** Último tick A3 aún válido para mostrar en rueda aunque no haya operaciones nuevas. */
 const LIVE_RETAIN_MS = 6 * 60 * 60 * 1000;
+const FUTURES_CACHE_MAX_AGE_MS = 3 * 60 * 1000;
 
 function getDolarUsaUlt() {
   const age = cache.updatedAt > 0 ? Date.now() - cache.updatedAt : Infinity;
@@ -367,6 +441,147 @@ function getDolarUsaUlt() {
   return null;
 }
 
+function mapFuturesEntry(symbol, entry, { staleOk = false } = {}) {
+  if (!entry) {
+    return { symbol, lastPrice: null, bid: null, ask: null, error: 'Sin cotización aún' };
+  }
+  const age = Date.now() - (entry.updatedAt || 0);
+  if (!staleOk && age > FUTURES_CACHE_MAX_AGE_MS) {
+    return { symbol, lastPrice: null, bid: null, ask: null, error: 'Sin cotización aún' };
+  }
+  const hasPx = entry.ask != null || entry.bid != null || entry.lastPrice != null;
+  return {
+    symbol,
+    lastPrice: entry.lastPrice ?? null,
+    bid: entry.bid ?? null,
+    ask: entry.ask ?? null,
+    error: hasPx ? null : 'Sin cotización aún',
+  };
+}
+
+/** Cache del WS persistente (Render/local). */
+function getCachedFuturesContracts(maxAgeMs = FUTURES_CACHE_MAX_AGE_MS) {
+  return listFuturesSymbols().map(symbol => {
+    const entry = futuresCache.get(symbol);
+    if (!entry) return { symbol, lastPrice: null, bid: null, ask: null, error: 'Sin cotización aún' };
+    const age = Date.now() - entry.updatedAt;
+    if (age > maxAgeMs) {
+      return { symbol, lastPrice: null, bid: null, ask: null, error: 'Sin cotización aún' };
+    }
+    return mapFuturesEntry(symbol, entry, { staleOk: true });
+  });
+}
+
+function hasFreshFuturesQuotes(contracts) {
+  return (contracts || []).some(c => c.ask != null || c.bid != null || c.lastPrice != null);
+}
+
+/**
+ * Snapshot one-shot vía WS A3 (guest). Sirve en Vercel serverless donde no hay WS largo.
+ * También como fallback si Primary REST/WS fallan.
+ */
+async function fetchFuturesSnapshot({ timeoutMs = 8_000 } = {}) {
+  const symbols = listFuturesSymbols();
+  const topics = symbols.map(topicForSymbol).filter(Boolean);
+  if (!topics.length) return [];
+
+  const { csrf, finalOrigin } = await resolveSession();
+  const url = `${wsBase}?session_id=&conn_id=`;
+  /** @type {Map<string, ReturnType<typeof parseMarketDataTick>>} */
+  const ticks = new Map();
+
+  const contracts = await new Promise((resolve, reject) => {
+    let settled = false;
+    let sock = null;
+    const finish = (value, err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        if (sock) {
+          sock.removeAllListeners();
+          sock.terminate();
+        }
+      } catch { /* noop */ }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      finish(symbols.map(symbol => {
+        const tick = ticks.get(symbol);
+        if (!tick) return { symbol, lastPrice: null, bid: null, ask: null, error: 'Sin cotización aún' };
+        applyFuturesTick(tick);
+        return mapFuturesEntry(symbol, {
+          symbol,
+          lastPrice: tick.price,
+          bid: tick.bid,
+          ask: tick.ask,
+          updatedAt: Date.now(),
+        }, { staleOk: true });
+      }));
+    }, timeoutMs);
+
+    try {
+      sock = new WebSocket(url, {
+        headers: {
+          ...(csrf ? { 'X-CSRF-TOKEN': csrf } : {}),
+          Origin: finalOrigin,
+          'User-Agent': 'Mozilla/5.0',
+        },
+        handshakeTimeout: 10_000,
+      });
+    } catch (err) {
+      finish(null, err);
+      return;
+    }
+
+    sock.on('open', () => {
+      sock.send(JSON.stringify({
+        _req: 'S',
+        topicType: 'md',
+        topics,
+        replace: true,
+      }));
+    });
+
+    sock.on('message', raw => {
+      const text = raw.toString().trim();
+      const lines = [];
+      if (text.startsWith('[')) {
+        try { lines.push(...JSON.parse(text)); } catch { /* ignore */ }
+      } else if (text.startsWith('M:')) {
+        lines.push(text);
+      }
+      for (const line of lines) {
+        const tick = parseMarketDataTick(line);
+        if (!tick?.symbol || !symbols.includes(tick.symbol)) continue;
+        ticks.set(tick.symbol, tick);
+        applyFuturesTick(tick);
+      }
+      if (ticks.size >= symbols.length) {
+        finish(symbols.map(symbol => {
+          const tick = ticks.get(symbol);
+          return mapFuturesEntry(symbol, {
+            symbol,
+            lastPrice: tick?.price ?? null,
+            bid: tick?.bid ?? null,
+            ask: tick?.ask ?? null,
+            updatedAt: Date.now(),
+          }, { staleOk: true });
+        }));
+      }
+    });
+
+    sock.on('error', err => finish(null, err));
+    sock.on('unexpected-response', (_req, res) => {
+      finish(null, new Error(`A3 WS HTTP ${res.statusCode}`));
+    });
+  });
+
+  return contracts;
+}
+
 function isConnected() {
   return ws?.readyState === WebSocket.OPEN;
 }
@@ -379,6 +594,9 @@ if (ENABLED) connect();
 
 module.exports = {
   getDolarUsaUlt,
+  getCachedFuturesContracts,
+  fetchFuturesSnapshot,
+  hasFreshFuturesQuotes,
   isConnected,
   getLastMessageAgeMs,
   forceReconnect,
