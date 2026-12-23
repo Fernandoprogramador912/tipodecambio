@@ -54,11 +54,14 @@ async function buildProjectionSnapshot(source = 'manual') {
       usd: rates.usd || null,
       eur: rates.eur || null,
       mep: rates.mep || null,
+      ccl: rates.ccl || null,
       spreadMepMayorista: rates.spreadMepMayorista || null,
+      brechas: rates.brechas || null,
       forexGlobal: rates.forexGlobal || null,
     },
     futures: {
       enabled: futures.enabled,
+      spot: futures.spot ?? null,
       contracts: (futures.contracts || []).slice(0, 10),
     },
     news: {

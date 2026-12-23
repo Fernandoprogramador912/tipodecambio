@@ -3,6 +3,7 @@ const { record } = require('./historyService');
 const { getForexVsUsd } = require('./forexService');
 const { getSpotRef, ENABLED: FUTURES_ENABLED } = require('../providers/futuresProvider');
 const cierreStore = require('./mayoristaCierreStore');
+const { buildBrechasPayload, parseCclQuote } = require('./brechaService');
 require('../config/mayoristaSource');
 
 const DOLAR_API_BASE = 'https://dolarapi.com/v1';
@@ -243,9 +244,8 @@ async function fetchMayorista() {
   if (!FUTURES_ENABLED) {
     throw new Error('ENABLE_FUTURES=true requerido para cotización mayorista desde A3');
   }
-  if (!process.env.FUTURES_USER || !process.env.FUTURES_PASSWORD) {
-    throw new Error('FUTURES_USER y FUTURES_PASSWORD requeridos');
-  }
+  // Primary es opcional: A3 Matriz guest + Ámbito/DolarApi alcanzan para Mayorista
+  // (misma estrategia que futuros DLR tras el snapshot A3).
 
   try {
     return await fetchMayoristaFromA3();
@@ -258,31 +258,76 @@ async function fetchMayorista() {
   }
 }
 
-async function fetchRates() {
-  const [usd, mep, forexGlobal] = await Promise.all([
-    fetchMayorista(),
-    axios.get(`${DOLAR_API_BASE}/dolares/bolsa`, { timeout: 5000 }).then(r => r.data).catch(() => null),
-    getForexVsUsd().catch(() => null),
+/** CCL en vivo: DolarApi principal → DolarApi Ámbito (sin API key). */
+async function fetchCcl() {
+  const [primary, ambito] = await Promise.allSettled([
+    axios.get(`${DOLAR_API_BASE}/dolares/contadoconliqui`, { timeout: 5000 }),
+    axios.get(`${DOLAR_API_BASE}/ambito/dolares/contadoconliqui`, { timeout: 5000 }),
   ]);
 
+  if (primary.status === 'fulfilled') {
+    const q = parseCclQuote(primary.value.data, 'DolarApi.com');
+    if (q) return q;
+  }
+  if (ambito.status === 'fulfilled') {
+    const q = parseCclQuote(ambito.value.data, 'Ámbito via DolarApi');
+    if (q) return q;
+  }
+  return null;
+}
+
+function mapMep(mep) {
+  if (!mep) return null;
+  return {
+    nombre: 'MEP (Bolsa)',
+    compra: mep.compra,
+    venta: mep.venta,
+    fechaActualizacion: mep.fechaActualizacion,
+    fuente: 'DolarApi.com',
+  };
+}
+
+function buildSpreadAndBrechas(usd, mep, ccl) {
   const mepCompra = mep?.compra ?? null;
-  const mayoristaVenta = usd.venta ?? null;
-  const spreadMonto = mepCompra && mayoristaVenta ? +(mepCompra - mayoristaVenta).toFixed(2) : null;
+  const mayoristaVenta = usd?.venta ?? null;
+  const spreadMonto = mepCompra != null && mayoristaVenta != null
+    ? +(mepCompra - mayoristaVenta).toFixed(2)
+    : null;
   const spreadPct = spreadMonto != null && mayoristaVenta
     ? +(spreadMonto / mayoristaVenta * 100).toFixed(2)
     : null;
 
+  const brechas = buildBrechasPayload({
+    mepCompra,
+    cclCompra: ccl?.compra ?? null,
+    cclVenta: ccl?.venta ?? null,
+    mayoristaVenta,
+  });
+
+  return {
+    spreadMepMayorista: { montoARS: spreadMonto, pct: spreadPct },
+    brechas,
+  };
+}
+
+async function fetchRates() {
+  const [usd, mep, ccl, forexGlobal] = await Promise.all([
+    fetchMayorista(),
+    axios.get(`${DOLAR_API_BASE}/dolares/bolsa`, { timeout: 5000 }).then(r => r.data).catch(() => null),
+    fetchCcl(),
+    getForexVsUsd().catch(() => null),
+  ]);
+
+  const mepMapped = mapMep(mep);
+  const { spreadMepMayorista, brechas } = buildSpreadAndBrechas(usd, mepMapped, ccl);
+
   return {
     usd,
     eur: buildEurVenta(usd, forexGlobal),
-    mep: mep ? {
-      nombre: 'MEP (Bolsa)',
-      compra: mep.compra,
-      venta: mep.venta,
-      fechaActualizacion: mep.fechaActualizacion,
-      fuente: 'DolarApi.com',
-    } : null,
-    spreadMepMayorista: { montoARS: spreadMonto, pct: spreadPct },
+    mep: mepMapped,
+    ccl,
+    spreadMepMayorista,
+    brechas,
     forexGlobal,
   };
 }
@@ -305,38 +350,36 @@ async function getRates() {
   if (cache.data && now - cache.fetchedAt < CACHE_TTL_MS) {
     const { usd: _u, ...rest } = cache.data;
     const eur = buildEurVenta(usd, rest.forexGlobal);
-    const merged = { ...rest, usd, eur, cached: true };
+    // Recalcular brechas con el Mayorista fresco (aceleración en memoria).
+    const { spreadMepMayorista, brechas } = buildSpreadAndBrechas(usd, rest.mep, rest.ccl);
+    const merged = { ...rest, usd, eur, spreadMepMayorista, brechas, cached: true };
     if (usd) maybeRecord(usd);
     return merged;
   }
 
   try {
-    const [mep, forexGlobal] = await Promise.all([
+    const [mep, ccl, forexGlobal] = await Promise.all([
       axios.get(`${DOLAR_API_BASE}/dolares/bolsa`, { timeout: 5000 }).then(r => r.data).catch(() => null),
+      fetchCcl().catch(err => {
+        console.warn('[ccl]', err.message);
+        return cache.data?.ccl ?? null;
+      }),
       getForexVsUsd().catch(err => {
         console.warn('[forexGlobal]', err.message);
         return cache.data?.forexGlobal ?? null;
       }),
     ]);
 
-    const mepCompra = mep?.compra ?? null;
-    const mayoristaVenta = usd.venta ?? null;
-    const spreadMonto = mepCompra && mayoristaVenta ? +(mepCompra - mayoristaVenta).toFixed(2) : null;
-    const spreadPct = spreadMonto != null && mayoristaVenta
-      ? +(spreadMonto / mayoristaVenta * 100).toFixed(2)
-      : null;
+    const mepMapped = mapMep(mep);
+    const { spreadMepMayorista, brechas } = buildSpreadAndBrechas(usd, mepMapped, ccl);
 
     const rates = {
       usd,
       eur: buildEurVenta(usd, forexGlobal),
-      mep: mep ? {
-        nombre: 'MEP (Bolsa)',
-        compra: mep.compra,
-        venta: mep.venta,
-        fechaActualizacion: mep.fechaActualizacion,
-        fuente: 'DolarApi.com',
-      } : null,
-      spreadMepMayorista: { montoARS: spreadMonto, pct: spreadPct },
+      mep: mepMapped,
+      ccl,
+      spreadMepMayorista,
+      brechas,
       forexGlobal,
     };
 
@@ -353,4 +396,4 @@ async function getRates() {
   }
 }
 
-module.exports = { getRates };
+module.exports = { getRates, fetchCcl };
